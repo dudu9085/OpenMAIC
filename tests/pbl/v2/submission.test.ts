@@ -1,3 +1,4 @@
+import zhCN from '@/lib/i18n/locales/zh-CN.json';
 /**
  * Tests for the submission helpers.
  *
@@ -11,7 +12,7 @@ import {
   listSubmissionsForMicrotask,
   summarizeLatestSubmissionForMicrotask,
   summarizeSubmissionsForMicrotask,
-} from '@/lib/pbl/v2/operations/submission';
+} from '@/lib/pbl/v2/operations/runtime/submission';
 import { buildRevisionGuidanceMessage } from '@/components/scene-renderers/pbl/v2/submission';
 import type { PBLEvaluation, PBLProjectV2 } from '@/lib/pbl/v2/types';
 
@@ -165,7 +166,7 @@ describe('buildRevisionGuidanceMessage', () => {
       evaluation,
       instructorId: 'role-i',
       microtaskId: 't1',
-      language: 'zh-CN',
+      copy: zhCN.pbl.v2.submission,
       revisionAttempt: 1,
     });
 
@@ -177,7 +178,7 @@ describe('buildRevisionGuidanceMessage', () => {
       evaluation,
       instructorId: 'role-i',
       microtaskId: 't1',
-      language: 'zh-CN',
+      copy: zhCN.pbl.v2.submission,
       revisionAttempt: 2,
     });
 

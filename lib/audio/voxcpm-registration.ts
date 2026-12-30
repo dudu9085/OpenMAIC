@@ -13,6 +13,8 @@ import {
   normalizeVoxCPMBackend,
   voxCPMBackendSupportsVoiceRegistration,
 } from '@/lib/audio/voxcpm';
+import { resolveTTSModel } from '@/lib/server/provider-config';
+import { audioEndpointPolicy, audioProviderFetch } from '@/lib/server/audio-provider-fetch';
 import type {
   VoiceRegistrationAdapter,
   VoiceRegistrationConfig,
@@ -59,11 +61,17 @@ function bootstrapSentence(language?: string): string {
 export async function voxCPMVoiceExists(
   cfg: VoiceRegistrationConfig,
   voiceId: string,
+  signal?: AbortSignal,
 ): Promise<boolean> {
-  const res = await fetch(`${v1(cfg.baseUrl)}/audio/voices`, {
-    method: 'GET',
-    headers: authHeaders(cfg.apiKey),
-  });
+  const res = await audioProviderFetch(
+    `${v1(cfg.baseUrl)}/audio/voices`,
+    {
+      method: 'GET',
+      headers: authHeaders(cfg.apiKey),
+      signal,
+    },
+    audioEndpointPolicy(cfg),
+  );
   if (!res.ok) return false;
   const data = (await res.json().catch(() => ({}))) as { voices?: unknown };
   return Array.isArray(data.voices) && data.voices.includes(voiceId);
@@ -73,6 +81,7 @@ export async function voxCPMVoiceExists(
 export async function registerVoxCPMVoice(
   cfg: VoiceRegistrationConfig,
   params: { voiceId: string; referenceAudioBase64: string; mimeType?: string },
+  signal?: AbortSignal,
 ): Promise<string> {
   const form = new FormData();
   form.set('name', params.voiceId);
@@ -83,11 +92,16 @@ export async function registerVoxCPMVoice(
     `${params.voiceId}.wav`,
   );
 
-  const res = await fetch(`${v1(cfg.baseUrl)}/audio/voices`, {
-    method: 'POST',
-    headers: authHeaders(cfg.apiKey),
-    body: form,
-  });
+  const res = await audioProviderFetch(
+    `${v1(cfg.baseUrl)}/audio/voices`,
+    {
+      method: 'POST',
+      headers: authHeaders(cfg.apiKey),
+      body: form,
+      signal,
+    },
+    audioEndpointPolicy(cfg),
+  );
   if (!res.ok) {
     throw new Error(`VoxCPM voice registration failed: ${res.status}`);
   }
@@ -99,20 +113,26 @@ export async function registerVoxCPMVoice(
 export async function bootstrapVoxCPMReferenceClip(
   cfg: VoiceRegistrationConfig,
   params: { design: VoiceDesign; language?: string },
+  signal?: AbortSignal,
 ): Promise<{ referenceAudioBase64: string; mimeType: string }> {
   const prompt = buildVoiceDesignPrompt(params.design);
   const sample = bootstrapSentence(params.language);
-  const res = await fetch(`${v1(cfg.baseUrl)}/audio/speech`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...authHeaders(cfg.apiKey) },
-    body: JSON.stringify({
-      model: cfg.model || VOXCPM_VLLM_MODEL_ID,
-      input: prompt ? `(${prompt})${sample}` : sample,
-      voice: 'default',
-      response_format: 'wav',
-      stream: false,
-    }),
-  });
+  const res = await audioProviderFetch(
+    `${v1(cfg.baseUrl)}/audio/speech`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8', ...authHeaders(cfg.apiKey) },
+      body: JSON.stringify({
+        model: cfg.model || VOXCPM_VLLM_MODEL_ID,
+        input: prompt ? `(${prompt})${sample}` : sample,
+        voice: 'default',
+        response_format: 'wav',
+        stream: false,
+      }),
+      signal,
+    },
+    audioEndpointPolicy(cfg),
+  );
   if (!res.ok) {
     throw new Error(`VoxCPM bootstrap synthesis failed: ${res.status}`);
   }
@@ -127,6 +147,12 @@ export async function bootstrapVoxCPMReferenceClip(
 export const voxcpmVoiceRegistrationAdapter: VoiceRegistrationAdapter = {
   supportsRegistration(options) {
     return voxCPMBackendSupportsVoiceRegistration(normalizeVoxCPMBackend(options?.backend));
+  },
+  // The registration call itself is model-less (multipart name + consent +
+  // audio_sample); the model only feeds the bootstrap reference-clip synthesis,
+  // so resolve it the same way the TTS route does (server pin wins, else client).
+  resolveRegistrationModel(clientModel) {
+    return resolveTTSModel('voxcpm-tts', clientModel);
   },
   voiceExists: voxCPMVoiceExists,
   registerVoice: registerVoxCPMVoice,

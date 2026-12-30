@@ -1,8 +1,13 @@
 'use client';
 
 /**
- * ActionsBar — Pro-mode "讲解脚本" bottom bar, a horizontal film-editing timeline
+ * ActionsBar — the "narration script" timeline: a horizontal film-editing strip
  * that is also a light editor for the scene's playback `actions`.
+ *
+ * This WAS the whole bottom bar. It is now the body of `EditDock`, which owns
+ * the surface (border, blur, height, fold) and the global edit bar above it, where
+ * the timeline shows its own controls through `useEditDock`, since they and the body
+ * share one piece of state.
  *
  * The scene's `actions` ARE the timeline: walked left→right, each `speech`
  * becomes an editable clip block (one spoken line, numbered) and every non-speech
@@ -12,30 +17,42 @@
  *
  * Editing (persisted via useStageStore.updateScene → actions-edit ops):
  * - speech clip text is editable inline (commit on blur);
- * - the header "添加动作" pill opens ActionPicker to insert a new action;
+ * - the header "Add action" pill opens ActionPicker to insert a new action;
  * - existing items drag to reorder; each card carries a delete button;
- * - clicking an element-bound cue arms canvas pick mode (useCanvasStore.pickTarget),
- *   so the target is chosen by clicking the element directly on the slide.
+ * - clicking an element-bound cue arms canvas pick mode (useCanvasStore.pickTarget
+ *   with purpose 'cue'), so the target is chosen by clicking the element directly
+ *   on the slide.
  *
- * Collapsible; height-resizable from the top edge; reactive to the stage store.
+ * Reactive to the stage store; collapse and height belong to the dock.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { nanoid } from 'nanoid';
+import { commitCourseEdit, stampGeneratedAudio } from '@/lib/edit/course-edit';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AudioLines,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
-  Flag,
-  FoldVertical,
+  CircleAlert,
   GripVertical,
+  Loader2,
   Play,
   Plus,
   RefreshCw,
+  Square,
   Trash2,
-  UnfoldVertical,
   Volume2,
+  VolumeX,
+  type LucideIcon,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { cn } from '@/lib/utils/cn';
@@ -43,7 +60,7 @@ import { useI18n } from '@/lib/hooks/use-i18n';
 import { useStageStore } from '@/lib/store/stage';
 import { useCanvasStore } from '@/lib/store/canvas';
 import { useSettingsStore } from '@/lib/store/settings';
-import { useAgentRegistry } from '@/lib/orchestration/registry/store';
+import { agentsToParticipants, useAgentRegistry } from '@/lib/orchestration/registry/store';
 import { AvatarDisplay } from '@/components/ui/avatar-display';
 import {
   Select,
@@ -54,7 +71,7 @@ import {
 } from '@/components/ui/select';
 import type { Action, DiscussionAction } from '@/lib/types/action';
 import type { SceneType } from '@/lib/types/stage';
-import { ELEMENT_BOUND, cueLabel, cueMeta, elementLabel } from './cue-meta';
+import { ELEMENT_BOUND, cueLabel, cueMeta, cueSummary, elementLabel } from './cue-meta';
 import { applyCuePreview, clearCuePreview, cuePreviewFor } from './cue-preview';
 import {
   appendDiscussion,
@@ -65,28 +82,41 @@ import {
   moveById,
   moveByIdDir,
   removeById,
-  setAudioIdById,
   setDiscussionAgentById,
   setDiscussionPromptById,
   setDiscussionTopicById,
   setSpeechTextClearAudioById,
 } from './actions-edit';
+import { DOCK_BAR_ACTION, DockBarTip, useEditDock } from '@/components/edit/EditDock/dock-context';
 import { ActionPicker } from './ActionPicker';
+import { QuietTextarea } from './QuietTextarea';
+import { revealScrollLeft } from './reveal-card';
 import type { PickerType } from './picker-options';
 import {
   audioExists,
   audioObjectUrl,
-  discardSpeechAudio,
   regenerateSpeechAudio,
+  resolveLegacySpeechAudioId,
   resolveSpeechAudioId,
-  speechAudioId,
 } from '@/lib/audio/regenerate-speech-tts';
+import { useMayGenerateForStage } from '@/lib/classroom/generation-permission';
+import { useModelCapabilities } from '@/lib/model-settings/use-model-settings';
 
 const EMPTY: Action[] = [];
 const EMPTY_ELEMENTS: { id?: string; type: string; content?: string }[] = [];
 // Stable empty set for the "no lines regenerating" state (avoids re-allocating
 // on every reset and keeps a constant identity between batch runs).
 const NO_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * Module-level single-flight controller for TTS preview: at most one
+ * SpeechTtsBar may be loading or playing at any moment, across every speech
+ * clip in the timeline. A bar registers its own `stop` handle when it starts a
+ * preview and clears it in `stopPreview` only when it is still the registered
+ * owner — so a stale stop (a superseded attempt, or an unmounted non-active
+ * bar) never kills the currently active preview.
+ */
+let activePreview: { stop: () => void } | null = null;
 
 /**
  * Clear the canvas spotlight/laser preview when a cue glyph unmounts while it is
@@ -107,11 +137,7 @@ function useClearCuePreviewOnUnmount() {
  */
 const INCOMPLETE_CLIP = 'border-dashed border-amber-400/70';
 
-const MIN_H = 168;
-const MAX_H = 520;
-const DEFAULT_H = 224;
-const LINE_H = 86; // height when collapsed to just the axis line of node icons (fits the chips)
-const AXIS_FROM_TOP = 20; // px from track top to the axis center (nodes hang below it)
+const AXIS_FROM_TOP = 12; // px from track top to the axis center (nodes hang below it)
 
 // Radix Select forbids an empty-string item value, so the discussion's
 // "unspecified agent" choice rides a sentinel that maps back to '' on change.
@@ -131,6 +157,9 @@ function propsOf(a: Action, t: TFn): Array<[string, string]> {
   const el = (a as { elementId?: string }).elementId;
   if (el) rows.push([t('edit.timeline.fieldElement'), el]);
   const content = (a as { content?: string }).content;
+  const target = (a as { target?: string }).target;
+  if (target) rows.push([t('edit.timeline.fieldElement'), target]);
+  if (a.type === 'widget_setState') rows.push([t('edit.timeline.fieldState'), cueSummary(a)]);
   if (content)
     rows.push([
       t('edit.timeline.fieldContent'),
@@ -166,7 +195,7 @@ function CueTooltip({ tip }: { tip: TooltipState }) {
 }
 
 // Native HTML5 drag snapshots the element's square bounding box, so a round
-// icon chip drags with white corners ("白边"). Suppress the ghost with a 1×1
+// icon chip drags with white corners ("white border"). Suppress the ghost with a 1×1
 // transparent image — the violet drop indicator carries the feedback instead.
 let blankDragImg: HTMLImageElement | null = null;
 function setBlankDragImage(e: React.DragEvent) {
@@ -184,6 +213,25 @@ function setBlankDragImage(e: React.DragEvent) {
 }
 
 /** Shared delete button — prominent, top-right of a card. */
+/**
+ * A card's secondary controls: out of sight until the card is hovered or holds the
+ * focus, so a card at rest is its words. Opacity, not display: they stay in the tab
+ * order and in place, and a screen without hover keeps them shown.
+ */
+const CARD_SECONDARY =
+  'flex shrink-0 items-center opacity-0 transition-opacity [[data-cue-card]:hover_&]:opacity-100 [[data-cue-card]:focus-within_&]:opacity-100 [@media(hover:none)]:opacity-100';
+/**
+ * One line, the same on every card, so their text lines up. 24 inside its divider, an
+ * even height, so a 14px icon lands on a whole pixel rather than half a pixel high. The
+ * right padding puts the delete icon's ink on the right edge of the text below (12px).
+ */
+const CARD_HEADER =
+  'flex h-[25px] shrink-0 items-center gap-1 border-b border-border/60 bg-muted/40 px-2';
+/** Every control in a card's header: one hit area, one icon size. */
+const CARD_ICON = 'size-3.5';
+/** The narration line's text; its height is whole, so the field can be cut to whole lines. */
+const SPEECH_LINE_PX = 19;
+
 function DeleteButton({ onDelete }: { onDelete: () => void }) {
   const { t } = useI18n();
   return (
@@ -250,36 +298,55 @@ function MoveButtons({
 
 type TtsStatus = 'none' | 'ready' | 'generating' | 'error';
 
-/** Audio status + 试听 / 重新生成 row, shown when managed TTS is on. */
-function SpeechTtsBar({
+/** TTS preview lifecycle: idle → loading (awaiting the blob URL) → playing → idle. */
+type PreviewPhase = 'idle' | 'loading' | 'playing';
+
+const STATUS_ICON: Record<TtsStatus, LucideIcon> = {
+  ready: Volume2,
+  none: VolumeX,
+  generating: Loader2,
+  error: CircleAlert,
+};
+
+/** Audio status + preview / regenerate, in the card's header, when managed TTS is on. */
+export function SpeechTtsBar({
   actionId,
   audioId,
+  audioUrl,
+  audioInvalidated,
   sceneOrder,
   language,
   text,
-  audioUrl,
   refreshKey,
   regenerating,
   onGenerated,
 }: {
   actionId: string;
   audioId?: string;
+  /** The legacy URL of an unconverted pair: narration exists until conversion removes it. */
+  audioUrl?: string;
+  audioInvalidated?: boolean;
   sceneOrder: number;
   language?: string;
   text: string;
-  audioUrl?: string;
   refreshKey?: number;
   regenerating?: boolean;
-  onGenerated: () => void;
+  /**
+   * Notification that regeneration succeeded. Carries the freshly allocated
+   * audioId so the caller can stamp it on the action: this tree allocates pool
+   * identities (the blob is stored under the returned id), so the id cannot be
+   * re-derived by the caller like the reference's deterministic key.
+   */
+  onGenerated: (audioId: string, sourceText: string) => Promise<void>;
 }) {
   const { t } = useI18n();
   const [status, setStatus] = useState<TtsStatus>('none');
-  // Holds this line in 生成中 across a batch ("全部配音") run and — crucially —
-  // until its OWN audio re-check resolves, so it can't briefly flash back to
-  // 未配音 in the window between the batch clearing `regenerating` and the async
-  // audioExists effect landing. Latched on the rising edge of `regenerating`,
-  // cleared inside that re-check effect (which the batch always re-triggers via
-  // `refreshKey`).
+  // Holds this line in the generating state across a batch ("Voice all") run
+  // and — crucially — until its OWN audio re-check resolves, so it can't
+  // briefly flash back to not voiced in the window between the batch clearing
+  // `regenerating` and the async audioExists effect landing. Latched on the
+  // rising edge of `regenerating`, cleared inside that re-check effect (which
+  // the batch always re-triggers via `refreshKey`).
   const [batchPending, setBatchPending] = useState(false);
   const [prevRegenerating, setPrevRegenerating] = useState(regenerating);
   if (regenerating !== prevRegenerating) {
@@ -288,32 +355,59 @@ function SpeechTtsBar({
     setPrevRegenerating(regenerating);
     if (regenerating) setBatchPending(true);
   }
+  // TTS preview state machine — local UI state for the preview button, kept
+  // apart from `status`/`effStatus` (audio availability + regeneration), which
+  // the playback lifecycle must not disturb.
+  const [previewPhase, setPreviewPhase] = useState<PreviewPhase>('idle');
+  // Generation token: every `stopPreview` (and every fresh `preview`) bumps it,
+  // so an in-flight `audioObjectUrl` await can tell it was superseded and drop
+  // its result — this is what kills the double-click double-Audio race.
+  const previewTokenRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const objUrlRef = useRef<string | null>(null);
 
-  // The audio's real key: the action's stamped audioId, else the canonical
-  // derived key (resolveSpeechAudioId is the single source of truth).
+  const [statusRecheck, setStatusRecheck] = useState(0);
   const lookupId = resolveSpeechAudioId(sceneOrder, { id: actionId, audioId });
+  const [readAudioId, setReadAudioId] = useState<string | undefined>(lookupId);
+  const [seededLookupId, setSeededLookupId] = useState(lookupId);
+  if (lookupId !== seededLookupId) {
+    setSeededLookupId(lookupId);
+    setReadAudioId(lookupId);
+  }
 
   const stopPreview = useCallback(() => {
+    // Invalidate every in-flight `preview()` await — a newer click, a takeover
+    // by another bar, or an unmount all funnel through here.
+    previewTokenRef.current += 1;
+    // Only the registered owner clears the module-level handle: a stale stop
+    // from a superseded or unmounted bar must not kill the current preview.
+    if (activePreview?.stop === stopPreview) activePreview = null;
     audioRef.current?.pause();
     audioRef.current = null;
     if (objUrlRef.current) {
       URL.revokeObjectURL(objUrlRef.current);
       objUrlRef.current = null;
     }
+    setPreviewPhase('idle');
   }, []);
 
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        if (audioUrl) {
-          if (alive) setStatus('ready');
-          return;
+        // A missing stamped id means "not generated" for new documents. Probe
+        // the deterministic key only to preserve pre-allocation Dexie rows.
+        const legacyId = lookupId
+          ? undefined
+          : await resolveLegacySpeechAudioId(sceneOrder, { id: actionId, audioInvalidated });
+        const candidateId = lookupId ?? legacyId;
+        // An unconverted pair's legacy URL is narration that exists: the id
+        // lookup may find nothing while the URL is still live.
+        const has = (candidateId ? await audioExists(candidateId) : false) || !!audioUrl;
+        if (alive) {
+          setReadAudioId(has ? candidateId : undefined);
+          setStatus((s) => (s === 'generating' ? s : has ? 'ready' : 'none'));
         }
-        const has = await audioExists(lookupId);
-        if (alive) setStatus((s) => (s === 'generating' ? s : has ? 'ready' : 'none'));
       } catch {
         /* IndexedDB read failed — leave status as-is (as before this change) */
       } finally {
@@ -322,41 +416,82 @@ function SpeechTtsBar({
         // pre-batch check that resolves mid-batch must NOT clear it (adding
         // regenerating to the deps also cancels such a check at batch start via
         // the cleanup below). Runs even if the read threw, so the row can never
-        // wedge in 生成中.
+        // wedge in the generating state.
         if (alive && !regenerating) setBatchPending(false);
       }
     })();
     return () => {
       alive = false;
     };
-  }, [lookupId, audioUrl, refreshKey, regenerating]);
+  }, [
+    lookupId,
+    actionId,
+    sceneOrder,
+    audioInvalidated,
+    audioUrl,
+    refreshKey,
+    regenerating,
+    statusRecheck,
+  ]);
 
   useEffect(() => () => stopPreview(), [stopPreview]);
 
   const preview = async () => {
-    stopPreview();
-    let src = audioUrl ?? null;
-    if (!src) {
-      src = await audioObjectUrl(lookupId);
-      objUrlRef.current = src;
+    // Global single-flight: stop whatever is loading/playing in ANY bar first.
+    // This also bumps the token, so this bar's own previous in-flight attempt
+    // is already invalidated by the time we capture the fresh token below.
+    activePreview?.stop();
+    const token = ++previewTokenRef.current;
+    setPreviewPhase('loading');
+    activePreview = { stop: stopPreview };
+    // The legacy URL of an unconverted pair is the narration when no pool or
+    // Dexie id resolved -- or when the resolved id turns out to have no local
+    // bytes, which is exactly the dangling-id case the URL survives for.
+    const src = (readAudioId ? await audioObjectUrl(readAudioId) : null) ?? audioUrl ?? null;
+    if (token !== previewTokenRef.current) {
+      // Superseded while loading (a newer click, a takeover, a stop): drop the
+      // result and revoke any blob URL we minted — the winner is in charge.
+      if (src && src.startsWith('blob:')) URL.revokeObjectURL(src);
+      return;
     }
-    if (!src) return;
+    if (!src) {
+      stopPreview();
+      return;
+    }
+    objUrlRef.current = src;
     const a = new Audio(src);
     audioRef.current = a;
     a.addEventListener('ended', stopPreview);
-    void a.play().catch(() => stopPreview());
+    a.addEventListener('error', stopPreview);
+    try {
+      await a.play();
+      // Stopped while play() was settling (e.g. a takeover in the gap): the
+      // stop already paused it, nothing more to do.
+      if (token !== previewTokenRef.current) return;
+      setPreviewPhase('playing');
+    } catch {
+      // Autoplay rejection etc. — treat like any other stop.
+      stopPreview();
+    }
   };
+
+  // The control that spends is withheld from a viewer; the ones that only listen
+  // and report stay. `regenerateSpeechAudio` refuses in any case.
+  const mayRegenerate = useMayGenerateForStage(useStageStore((state) => state.stage?.id));
 
   const regenerate = async () => {
     setStatus('generating');
     try {
-      const id = await regenerateSpeechAudio(sceneOrder, { id: actionId, text }, language);
-      if (id) {
-        onGenerated();
-        setStatus('ready');
-      } else {
-        setStatus('none');
-      }
+      const previousAudioId = audioId;
+      const id = await regenerateSpeechAudio(
+        sceneOrder,
+        { id: actionId, text, audioId: previousAudioId },
+        language,
+      );
+      if (id) await onGenerated(id, text);
+      // Preview only the id the line actually kept after any intervening edits.
+      setStatus('none');
+      setStatusRecheck((n) => n + 1);
     } catch {
       setStatus('error');
     }
@@ -371,54 +506,93 @@ function SpeechTtsBar({
     },
     error: { label: t('edit.tts.statusError'), cls: 'text-rose-500' },
   };
-  // A batch "全部配音" run drives this line's loading state from the parent
+  // A batch "Voice all" run drives this line's loading state from the parent
   // (regenerating) — independent of the local single-line status. `batchPending`
-  // extends 生成中 past the prop clearing, until this line's own audio re-check
-  // resolves to 已配音 / 未配音, so the batch end shows a clean 生成中 → 已配音
-  // transition with no intermediate flash.
+  // extends the generating state past the prop clearing, until this line's own
+  // audio re-check resolves to voiced / not voiced, so the batch end shows a
+  // clean generating → voiced transition with no intermediate flash.
   const effStatus: TtsStatus = regenerating || batchPending ? 'generating' : status;
   const s = STATUS[effStatus];
+  const previewLabel =
+    previewPhase === 'loading'
+      ? t('edit.tts.cancelPreview')
+      : previewPhase === 'playing'
+        ? t('edit.tts.stopPreview')
+        : t('edit.tts.preview');
+  // idle → Play; loading → spinner (click cancels the load); playing → Stop.
+  const PreviewIcon =
+    previewPhase === 'loading' ? Loader2 : previewPhase === 'playing' ? Square : Play;
+
+  const StatusIcon = STATUS_ICON[effStatus];
+  const playable = effStatus === 'ready';
 
   return (
-    <div className="flex items-center gap-1 border-t border-border/60 px-2 py-1">
-      <Volume2 className="size-3 shrink-0 text-muted-foreground/40" />
-      <span className={cn('text-[10px] font-medium', s.cls)}>{s.label}</span>
-      <span className="ml-auto" />
-      <button
-        type="button"
-        onClick={preview}
-        disabled={effStatus !== 'ready'}
-        className="grid size-5 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent"
-        aria-label={t('edit.tts.preview')}
-        title={t('edit.tts.preview')}
+    <>
+      <span
+        data-testid="speech-tts-status"
+        data-status={effStatus}
+        title={s.label}
+        className={cn('flex min-w-0 flex-1 items-center gap-1', s.cls)}
       >
-        <Play className="size-3" />
-      </button>
-      <button
-        type="button"
-        onClick={regenerate}
-        disabled={effStatus === 'generating' || !text.trim()}
-        className="grid size-5 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent"
-        aria-label={t('edit.tts.regenerate')}
-        title={t('edit.tts.regenerate')}
-      >
-        <RefreshCw className={cn('size-3', effStatus === 'generating' && 'animate-spin')} />
-      </button>
-    </div>
+        <StatusIcon
+          className={cn(CARD_ICON, 'shrink-0', effStatus === 'generating' && 'animate-spin')}
+          aria-hidden="true"
+        />
+        {/* The label when there is room, not a piece of it: what does not fit on
+            the empty first line wraps out of the clipped one. */}
+        <span className="flex h-3.5 min-w-0 flex-1 flex-wrap items-center overflow-hidden">
+          <span className="h-3.5 w-0" />
+          <span className="-translate-y-[0.5px] whitespace-nowrap text-[10px] font-medium leading-[14px]">
+            {s.label}
+          </span>
+        </span>
+      </span>
+      {/* Play is there at rest once there is something to hear. */}
+      <span className={playable ? 'flex shrink-0 items-center' : CARD_SECONDARY}>
+        <button
+          type="button"
+          onClick={previewPhase === 'idle' ? () => void preview() : stopPreview}
+          disabled={!playable}
+          className={cn(
+            'grid size-5 place-items-center rounded-md transition-colors disabled:opacity-30 disabled:hover:bg-transparent',
+            previewPhase === 'playing'
+              ? 'text-rose-500 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400'
+              : 'text-muted-foreground/60 hover:bg-muted hover:text-foreground',
+          )}
+          aria-label={previewLabel}
+          title={previewLabel}
+        >
+          <PreviewIcon className={cn(CARD_ICON, previewPhase === 'loading' && 'animate-spin')} />
+        </button>
+      </span>
+      {mayRegenerate ? (
+        <span className={CARD_SECONDARY}>
+          <button
+            type="button"
+            onClick={regenerate}
+            disabled={effStatus === 'generating' || !text.trim()}
+            className="grid size-5 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground disabled:opacity-30 disabled:hover:bg-transparent"
+            aria-label={t('edit.tts.regenerate')}
+            title={t('edit.tts.regenerate')}
+          >
+            <RefreshCw className={CARD_ICON} />
+          </button>
+        </span>
+      ) : null}
+    </>
   );
 }
 
 /** One spoken line — a numbered, editable clip block. */
 function SpeechClip({
   text,
-  index,
   actionId,
   audioId,
+  audioUrl,
+  audioInvalidated,
   sceneOrder,
   language,
-  autoFocus,
   ttsActive,
-  audioUrl,
   ttsRefresh,
   regenerating,
   onCommit,
@@ -430,21 +604,19 @@ function SpeechClip({
   canMoveRight,
   onDragStart,
   onDragEnd,
-  onFocused,
 }: {
   text: string;
-  index: number;
   actionId: string;
   audioId?: string;
+  audioUrl?: string;
+  audioInvalidated?: boolean;
   sceneOrder: number;
   language?: string;
-  autoFocus: boolean;
   ttsActive: boolean;
-  audioUrl?: string;
   ttsRefresh?: number;
   regenerating?: boolean;
   onCommit: (text: string) => void;
-  onGenerated: () => void;
+  onGenerated: (audioId: string, sourceText: string) => Promise<void>;
   onDelete: () => void;
   onMoveLeft: () => void;
   onMoveRight: () => void;
@@ -452,7 +624,6 @@ function SpeechClip({
   canMoveRight: boolean;
   onDragStart: (e: React.DragEvent) => void;
   onDragEnd: () => void;
-  onFocused: () => void;
 }) {
   const { t } = useI18n();
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -470,56 +641,61 @@ function SpeechClip({
     }
   }, [text]);
 
-  useEffect(() => {
-    if (autoFocus) {
-      ref.current?.focus();
-      onFocused();
-    }
-  }, [autoFocus, onFocused]);
-
   const commit = () => {
     if (dirtyRef.current && val !== text) onCommit(val);
     dirtyRef.current = false;
   };
 
-  const SpeechIcon = cueMeta('speech').icon;
   const needsText = !text.trim();
 
   return (
     <div
+      data-cue-card=""
       className={cn(
-        'group/clip relative flex h-full w-[228px] shrink-0 flex-col overflow-hidden rounded-xl border border-border/85 bg-white/75 shadow-sm transition-colors focus-within:border-violet-400 hover:border-violet-300/70 dark:bg-slate-800/50 dark:hover:border-violet-500/40',
+        'relative flex h-full w-[340px] shrink-0 flex-col overflow-hidden rounded-xl border border-border/85 bg-white/75 shadow-sm transition-colors focus-within:border-violet-400 hover:border-violet-300/70 dark:bg-slate-800/50 dark:hover:border-violet-500/40',
         needsText && INCOMPLETE_CLIP,
       )}
     >
-      <span className="absolute inset-x-0 top-0 h-[3px] bg-primary/35" />
-      <div className="flex items-center gap-1.5 border-b border-border/60 bg-muted/40 px-2 py-1">
+      <div className={CARD_HEADER}>
         <span
           draggable
           onDragStart={onDragStart}
           onDragEnd={onDragEnd}
-          className="cursor-grab text-muted-foreground/50 transition-colors hover:text-muted-foreground active:cursor-grabbing"
+          className="flex shrink-0 cursor-grab text-muted-foreground/50 transition-colors hover:text-muted-foreground active:cursor-grabbing"
           aria-label={t('edit.timeline.reorder')}
         >
-          <GripVertical className="size-3.5" />
+          <GripVertical className={CARD_ICON} />
         </span>
-        <span className="font-mono text-[10px] font-semibold tabular-nums text-muted-foreground/55">
-          {String(index).padStart(2, '0')}
+        {ttsActive ? (
+          <SpeechTtsBar
+            actionId={actionId}
+            audioId={audioId}
+            audioUrl={audioUrl}
+            audioInvalidated={audioInvalidated}
+            sceneOrder={sceneOrder}
+            language={language}
+            text={val}
+            refreshKey={ttsRefresh}
+            regenerating={regenerating}
+            onGenerated={onGenerated}
+          />
+        ) : (
+          <span className="ml-auto" />
+        )}
+        <span className={CARD_SECONDARY}>
+          <MoveButtons
+            onLeft={onMoveLeft}
+            onRight={onMoveRight}
+            canLeft={canMoveLeft}
+            canRight={canMoveRight}
+          />
+          <DeleteButton onDelete={onDelete} />
         </span>
-        <SpeechIcon className="size-3 text-primary/45" />
-        <span className="ml-auto mr-0.5 text-[8.5px] font-medium uppercase tracking-[0.12em] text-muted-foreground/50">
-          {t('edit.cue.speech')}
-        </span>
-        <MoveButtons
-          onLeft={onMoveLeft}
-          onRight={onMoveRight}
-          canLeft={canMoveLeft}
-          canRight={canMoveRight}
-        />
-        <DeleteButton onDelete={onDelete} />
       </div>
-      <textarea
+      <QuietTextarea
         ref={ref}
+        lineHeightPx={SPEECH_LINE_PX}
+        wrapperClassName="mt-1"
         value={val}
         onChange={(e) => {
           dirtyRef.current = true;
@@ -527,21 +703,105 @@ function SpeechClip({
         }}
         onBlur={commit}
         placeholder={t('edit.timeline.speechPlaceholder')}
-        className="flex-1 resize-none bg-transparent px-3 py-2 text-[12.5px] leading-[1.7] text-foreground/90 outline-none placeholder:text-muted-foreground/40 [scrollbar-width:thin]"
+        className="px-3 text-[12.5px] leading-[19px] text-foreground/90 placeholder:text-muted-foreground/40"
       />
-      {ttsActive && (
-        <SpeechTtsBar
-          actionId={actionId}
-          audioId={audioId}
-          sceneOrder={sceneOrder}
-          language={language}
-          text={val}
-          audioUrl={audioUrl}
-          refreshKey={ttsRefresh}
-          regenerating={regenerating}
-          onGenerated={onGenerated}
-        />
+    </div>
+  );
+}
+
+/** Who opens the discussion: an avatar and a name, quiet until it is pointed at. */
+function DiscussionAgentSelect({
+  agentId,
+  agents,
+  onChange,
+}: {
+  agentId: string;
+  agents: { id: string; name: string; avatar?: string }[];
+  onChange: (agentId: string) => void;
+}) {
+  const { t } = useI18n();
+  const avatar = (a: { avatar?: string; name: string }) => (
+    <span className="size-5 shrink-0 overflow-hidden rounded-full bg-muted">
+      {a.avatar ? <AvatarDisplay src={a.avatar} alt={a.name} /> : null}
+    </span>
+  );
+  return (
+    <Select
+      value={agentId || DISCUSSION_AGENT_NONE}
+      onValueChange={(v) => onChange(v === DISCUSSION_AGENT_NONE ? '' : v)}
+    >
+      <SelectTrigger
+        size="sm"
+        data-testid="discussion-agent"
+        aria-label={t('edit.timeline.discussionAgent')}
+        className="min-w-0 max-w-[112px] data-[size=sm]:h-[22px] gap-0.5 rounded-md border-0 bg-transparent px-1 py-0 text-[11px] text-foreground/80 shadow-none transition-colors hover:bg-gray-500/[0.08] focus-visible:ring-1 focus-visible:ring-primary/50 dark:bg-transparent dark:hover:bg-gray-400/[0.08] [&_svg]:size-3 [&_svg]:opacity-60 [&>span]:flex [&>span]:min-w-0 [&>span]:items-center [&>span]:gap-1"
+      >
+        <SelectValue placeholder={t('edit.timeline.discussionAgentUnset')} />
+      </SelectTrigger>
+      <SelectContent className="max-h-56">
+        <SelectItem value={DISCUSSION_AGENT_NONE} className="text-[12px]">
+          <span className="text-muted-foreground">{t('edit.timeline.discussionAgentUnset')}</span>
+        </SelectItem>
+        {agents.map((a) => (
+          <SelectItem key={a.id} value={a.id} className="text-[12px]">
+            <span className="flex min-w-0 items-center gap-1.5">
+              {avatar(a)}
+              <span className="truncate">{a.name}</span>
+            </span>
+          </SelectItem>
+        ))}
+        {/* keep a set agent visible even if it's no longer in the scene roster */}
+        {agentId && !agents.some((a) => a.id === agentId) && (
+          <SelectItem value={agentId} className="text-[12px]">
+            <span className="truncate font-mono">{agentId}</span>
+          </SelectItem>
+        )}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/**
+ * One row of the discussion card, the same shape as the initiator in its header: a grey
+ * name on the left, its value on the right. The rows share the name column, which is as
+ * wide as the longest word of either name, so a name only ever breaks between words. On
+ * a low dock there is room for two tight lines of name and the row centers on them;
+ * otherwise `labelClassName` puts the name's first baseline on the text's.
+ */
+function DiscussionField({
+  label,
+  labelClassName,
+  rowClassName,
+  className,
+  ...field
+}: ComponentProps<typeof QuietTextarea> & {
+  label: string;
+  labelClassName: string;
+  rowClassName?: string;
+}) {
+  const id = useId();
+  return (
+    <div
+      className={cn(
+        'group/field col-span-2 grid min-h-0 grid-cols-subgrid grid-rows-[minmax(0,1fr)] overflow-hidden pb-1 pl-3 pr-1.5 pt-[5px] transition-colors hover:bg-muted/70 focus-within:bg-primary/[0.05] hover:focus-within:bg-primary/[0.05] dark:focus-within:bg-primary/[0.12] [@container(max-height:90px)]:py-px',
+        rowClassName,
       )}
+    >
+      <label
+        htmlFor={id}
+        className={cn(
+          'text-[10px] font-medium leading-[14px] text-muted-foreground [word-break:keep-all] group-focus-within/field:text-primary supports-[word-break:auto-phrase]:[word-break:auto-phrase] [@container(max-height:90px)]:self-center [@container(max-height:90px)]:pt-0 [@container(max-height:90px)]:leading-3',
+          labelClassName,
+        )}
+      >
+        {label}
+      </label>
+      <QuietTextarea
+        {...field}
+        id={id}
+        wrapperClassName="[@container(max-height:90px)]:flex [@container(max-height:90px)]:items-center"
+        className={cn('pr-1.5', className)}
+      />
     </div>
   );
 }
@@ -573,7 +833,6 @@ function DiscussionClip({
   onDelete: () => void;
 }) {
   const { t } = useI18n();
-  const m = cueMeta('discussion');
   const needsTopic = !topic.trim();
   // Local drafts committed on blur; synced from props when not mid-edit so a
   // concurrent store update can't clobber an in-flight edit (mirrors SpeechClip).
@@ -592,95 +851,66 @@ function DiscussionClip({
 
   return (
     <div
+      data-cue-card=""
       className={cn(
-        'group/disc relative flex h-full w-[228px] shrink-0 flex-col overflow-hidden rounded-xl border border-gray-200/80 bg-white/70 shadow-sm transition-colors focus-within:border-yellow-400 hover:border-yellow-300/70 dark:border-gray-700/60 dark:bg-slate-800/50 dark:hover:border-yellow-500/40',
+        'relative flex h-full w-[240px] shrink-0 flex-col overflow-hidden rounded-xl border border-gray-200/80 bg-white/70 shadow-sm transition-colors focus-within:border-violet-400 hover:border-violet-300/70 dark:border-gray-700/60 dark:bg-slate-800/50 dark:hover:border-violet-500/40',
         needsTopic && INCOMPLETE_CLIP,
       )}
     >
-      {/* The empty state reads from the amber dashed frame + the "topic
-          (required)" placeholder; the discussion keeps its Flag glyph identity. */}
-      <span className={cn('absolute inset-x-0 top-0 h-[3px]', m.accent)} />
-      <div className="flex items-center gap-1.5 border-b border-yellow-300/50 bg-yellow-400/15 px-2 py-1 dark:border-yellow-500/25 dark:bg-yellow-500/10">
-        <span className="flex size-4 items-center justify-center rounded-md bg-yellow-400 text-yellow-950 dark:bg-yellow-500 dark:text-slate-900">
-          <Flag className="size-2.5" />
-        </span>
-        <span className="text-[8.5px] font-semibold uppercase tracking-[0.12em] text-yellow-700 dark:text-yellow-400">
+      {/* The empty state reads from the amber dashed frame and the topic's "required"
+          placeholder; the node above it is the Flag. pl-3 puts the header's name on the
+          12px edge of the labels below. */}
+      <div className={cn(CARD_HEADER, 'pl-3')}>
+        <span
+          title={t('edit.timeline.discussionTerminalHint')}
+          className="-translate-y-[0.5px] truncate text-[10px] font-medium leading-[14px] text-foreground/70"
+        >
           {t('edit.cue.discussion')}
         </span>
-        <span
-          className="ml-auto text-[8.5px] font-medium uppercase tracking-[0.1em] text-yellow-600/70 dark:text-yellow-500/60"
-          title={t('edit.timeline.discussionTerminalHint')}
-        >
-          {t('edit.timeline.discussionTerminal')}
+        <span className="ml-auto flex min-w-0 items-center gap-1">
+          <span className="-translate-y-[0.5px] shrink-0 text-[10px] leading-[14px] text-muted-foreground/70">
+            {t('edit.timeline.discussionAgent')}
+          </span>
+          <DiscussionAgentSelect agentId={agentId} agents={agents} onChange={onAgentChange} />
         </span>
-        <DeleteButton onDelete={onDelete} />
+        <span className={CARD_SECONDARY}>
+          <DeleteButton onDelete={onDelete} />
+        </span>
       </div>
-      <textarea
-        value={topicVal}
-        onChange={(e) => {
-          topicDirty.current = true;
-          setTopicVal(e.target.value);
-        }}
-        onBlur={() => {
-          if (topicDirty.current) onTopicChange(topicVal);
-          topicDirty.current = false;
-        }}
-        placeholder={t('edit.timeline.discussionTopicPlaceholder')}
-        className="h-[46px] shrink-0 resize-none bg-transparent px-3 pt-2 text-[12.5px] font-medium leading-[1.55] text-foreground/85 outline-none placeholder:font-normal placeholder:text-amber-500/60 [scrollbar-width:thin]"
-      />
-      <textarea
-        value={promptVal}
-        onChange={(e) => {
-          promptDirty.current = true;
-          setPromptVal(e.target.value);
-        }}
-        onBlur={() => {
-          if (promptDirty.current) onPromptChange(promptVal);
-          promptDirty.current = false;
-        }}
-        placeholder={t('edit.timeline.discussionPromptPlaceholder')}
-        className="min-h-0 flex-1 resize-none bg-transparent px-3 text-[11px] leading-[1.6] text-muted-foreground outline-none placeholder:text-muted-foreground/35 [scrollbar-width:thin]"
-      />
-      <div className="flex items-center gap-1 border-t border-gray-100 px-2 py-1 dark:border-gray-700/50">
-        <span className="shrink-0 text-[9px] text-muted-foreground/50">
-          {t('edit.timeline.discussionAgent')}
-        </span>
-        <Select
-          value={agentId || DISCUSSION_AGENT_NONE}
-          onValueChange={(v) => onAgentChange(v === DISCUSSION_AGENT_NONE ? '' : v)}
-        >
-          <SelectTrigger
-            size="sm"
-            className="ml-auto h-6 max-w-[150px] gap-1 rounded border-border px-1.5 py-0 text-[10px] shadow-none focus-visible:ring-yellow-400/40 [&_svg]:size-3"
-          >
-            <SelectValue placeholder={t('edit.timeline.discussionAgentUnset')} />
-          </SelectTrigger>
-          <SelectContent className="max-h-56">
-            <SelectItem value={DISCUSSION_AGENT_NONE} className="text-[11px]">
-              <span className="text-muted-foreground">
-                {t('edit.timeline.discussionAgentUnset')}
-              </span>
-            </SelectItem>
-            {agents.map((a) => (
-              <SelectItem key={a.id} value={a.id} className="text-[11px]">
-                <span className="flex items-center gap-1.5">
-                  {a.avatar && (
-                    <span className="size-4 shrink-0 overflow-hidden rounded-full bg-muted">
-                      <AvatarDisplay src={a.avatar} alt={a.name} />
-                    </span>
-                  )}
-                  {a.name}
-                </span>
-              </SelectItem>
-            ))}
-            {/* keep a set agent visible even if it's no longer in the scene roster */}
-            {agentId && !agents.some((a) => a.id === agentId) && (
-              <SelectItem value={agentId} className="text-[11px]">
-                {agentId}
-              </SelectItem>
-            )}
-          </SelectContent>
-        </Select>
+      <div className="grid min-h-0 flex-1 grid-cols-[fit-content(58px)_minmax(0,1fr)] grid-rows-[minmax(0,55fr)_minmax(29px,45fr)] gap-x-2 [container-type:size]">
+        <DiscussionField
+          label={t('edit.timeline.discussionTopicLabel')}
+          labelClassName="pt-[3px]"
+          lineHeightPx={19}
+          value={topicVal}
+          onChange={(e) => {
+            topicDirty.current = true;
+            setTopicVal(e.target.value);
+          }}
+          onBlur={() => {
+            if (topicDirty.current) onTopicChange(topicVal);
+            topicDirty.current = false;
+          }}
+          placeholder={t('edit.timeline.discussionTopicPlaceholder')}
+          className="text-[12.5px] font-medium leading-[19px] text-foreground/90 placeholder:font-normal placeholder:text-amber-600/70 dark:placeholder:text-amber-400/70"
+        />
+        <DiscussionField
+          label={t('edit.timeline.discussionPromptLabel')}
+          labelClassName="pt-[2px]"
+          lineHeightPx={17}
+          rowClassName="border-t border-border/60"
+          value={promptVal}
+          onChange={(e) => {
+            promptDirty.current = true;
+            setPromptVal(e.target.value);
+          }}
+          onBlur={() => {
+            if (promptDirty.current) onPromptChange(promptVal);
+            promptDirty.current = false;
+          }}
+          placeholder={t('edit.timeline.discussionPromptPlaceholder')}
+          className="text-[12px] leading-[17px] text-foreground/70 placeholder:text-muted-foreground/50"
+        />
       </div>
     </div>
   );
@@ -720,16 +950,20 @@ function CueMarker({
   useClearCuePreviewOnUnmount();
   const m = cueMeta(action.type);
   const label = cueLabel(action.type, t);
-  const Icon = m.icon;
   const bound = ELEMENT_BOUND.has(action.type);
   const elementId = (action as { elementId?: string }).elementId ?? '';
   const needsTarget = bound && !elementId;
   // Bound cue → show what it's actually pointing at, not a generic "bound";
   // the element may have been deleted since binding, so fall back gracefully.
   const boundEl = elementId ? elements.find((e) => e.id === elementId) : undefined;
+  const summary = cueSummary(action);
+  const targetLine = needsTarget
+    ? t('edit.timeline.pickElement')
+    : `→ ${boundEl ? elementLabel(boundEl, t) : t('edit.timeline.bound')}`;
 
   return (
     <div
+      data-cue-card=""
       draggable
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
@@ -745,7 +979,7 @@ function CueMarker({
         if (bound) onPick();
       }}
       className={cn(
-        'group/cue relative flex h-full w-[108px] shrink-0 flex-col overflow-hidden rounded-xl border border-gray-200/80 bg-white/65 shadow-sm transition-colors dark:border-gray-700/60 dark:bg-slate-800/40',
+        'relative flex h-full w-[104px] shrink-0 flex-col overflow-hidden rounded-xl border border-gray-200/80 bg-white/65 shadow-sm transition-colors dark:border-gray-700/60 dark:bg-slate-800/40',
         bound
           ? 'cursor-pointer hover:border-violet-300/70 dark:hover:border-violet-500/40'
           : 'cursor-grab active:cursor-grabbing',
@@ -753,19 +987,18 @@ function CueMarker({
       )}
       aria-label={label}
     >
-      <span className={cn('absolute inset-x-0 top-0 h-[3px]', m.accent)} />
-      <div className="flex items-center gap-0.5 px-1 pt-1">
+      <div className={CARD_HEADER}>
         <span
           draggable
           onDragStart={onDragStart}
           onDragEnd={onDragEnd}
           onClick={(e) => e.stopPropagation()}
-          className="cursor-grab text-muted-foreground/35 transition-colors hover:text-muted-foreground active:cursor-grabbing"
+          className="flex shrink-0 cursor-grab text-muted-foreground/50 transition-colors hover:text-muted-foreground active:cursor-grabbing"
           aria-label={t('edit.timeline.reorder')}
         >
-          <GripVertical className="size-3.5" />
+          <GripVertical className={CARD_ICON} />
         </span>
-        <span className="ml-auto flex items-center">
+        <span className={cn(CARD_SECONDARY, 'ml-auto')}>
           <MoveButtons
             onLeft={onMoveLeft}
             onRight={onMoveRight}
@@ -775,23 +1008,33 @@ function CueMarker({
           <DeleteButton onDelete={onDelete} />
         </span>
       </div>
-      <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-1 pb-1">
-        <span className={cn('flex size-8 items-center justify-center rounded-full', m.glyph)}>
-          <Icon className="size-4" />
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-0.5 px-2 text-center">
+        <span
+          title={label}
+          className="line-clamp-2 max-w-full text-[12px] font-medium leading-[16px] text-foreground/85 [overflow-wrap:anywhere]"
+        >
+          {label}
         </span>
-        <span className="text-[10px] font-medium text-foreground/70">{label}</span>
+        {!bound && summary ? (
+          <span
+            data-testid="cue-summary"
+            title={summary}
+            className="max-w-full truncate text-[11px] leading-[16px] text-muted-foreground"
+          >
+            {summary}
+          </span>
+        ) : null}
         {bound && (
           <span
+            title={targetLine}
             className={cn(
-              'text-[9px]',
+              'max-w-full truncate text-[11px] leading-[16px]',
               needsTarget
                 ? 'font-medium text-amber-600 dark:text-amber-400'
-                : 'text-muted-foreground/45',
+                : 'text-muted-foreground',
             )}
           >
-            {needsTarget
-              ? t('edit.timeline.pickElement')
-              : `→ ${boundEl ? elementLabel(boundEl, t) : t('edit.timeline.bound')}`}
+            {targetLine}
           </span>
         )}
       </div>
@@ -848,7 +1091,7 @@ function NodeDot({
         if (bound) onPick();
       }}
       className={cn(
-        'grid size-6 place-items-center ring-2 ring-white transition-transform hover:scale-110 dark:ring-slate-900',
+        'grid size-5 place-items-center ring-2 ring-white transition-transform hover:scale-110 dark:ring-slate-900',
         isDiscussion ? 'rounded-[7px]' : 'rounded-full',
         needsTarget
           ? 'text-amber-600 bg-amber-100 ring-amber-200 animate-pulse dark:bg-amber-500/20 dark:text-amber-400'
@@ -863,7 +1106,7 @@ function NodeDot({
       )}
       aria-label={label}
     >
-      <Icon className="size-3.5" />
+      <Icon className="size-3" />
     </span>
   );
 }
@@ -897,7 +1140,7 @@ function DropZone({
         onDrop();
       }}
       className={cn(
-        'group/ins relative flex h-full shrink-0 items-start justify-center pt-2 transition-all',
+        'group/ins relative flex h-full shrink-0 items-start justify-center pt-px transition-all',
         flex ? 'flex-1' : active ? 'w-10' : 'w-4',
       )}
     >
@@ -941,10 +1184,15 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
         | undefined
     )?.canvas?.elements ?? EMPTY_ELEMENTS;
   const language = useStageStore((s) => s.stage?.languageDirective);
-  // Managed TTS on → speech clips show audio status + 试听 / 重新生成.
-  const ttsActive = useSettingsStore(
-    (s) => s.ttsEnabled && s.ttsProviderId !== 'browser-native-tts',
-  );
+  // Managed TTS on → speech clips show audio status + preview / regenerate.
+  // The ownership gate belongs on regeneration alone: listening back to
+  // narration that already exists, and seeing whether a line has any, spend
+  // nothing, and a course with no ownership record must not lose its playback
+  // controls the way it must lose its ability to bill the operator.
+  const ttsTarget = useModelCapabilities().tts;
+  const ttsActive = !!ttsTarget && ttsTarget.registryId !== 'browser-native-tts';
+  const stageId = useStageStore((s) => s.stage?.id);
+  const mayGenerate = useMayGenerateForStage(stageId);
 
   // Agents a discussion can be initiated by — sourced from the user's currently
   // SELECTED agents, the exact set the playback engine gates on: it skips (and
@@ -955,23 +1203,25 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
   // which is correct since an unset `agentId` is never skipped.
   const agentsRecord = useAgentRegistry((s) => s.agents);
   const selectedAgentIds = useSettingsStore((s) => s.selectedAgentIds);
+  // Who the room sees, by the names it sees them by: the course's roster, or the
+  // default roster's localized names.
   const discussionAgents = useMemo(
     () =>
-      selectedAgentIds
-        .map((id) => agentsRecord[id])
-        .filter(Boolean)
-        .map((a) => ({ id: a.id, name: a.name, avatar: a.avatar })),
-    [selectedAgentIds, agentsRecord],
+      selectedAgentIds.some((id) => agentsRecord[id])
+        ? agentsToParticipants(selectedAgentIds, t).filter((p) => p.role !== 'user')
+        : [],
+    [selectedAgentIds, agentsRecord, t],
   );
 
-  const [lineMode, setLineMode] = useState(false); // collapse to just the axis line of node icons
+  const { expand: expandDock, barActions: dockBarSlot } = useEditDock();
   const [tip, setTip] = useState<TooltipState | null>(null);
   const [dragOver, setDragOver] = useState<number | null>(null);
-  const [focusId, setFocusId] = useState<string | null>(null);
+  const [revealId, setRevealId] = useState<string | null>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
   const [regenAll, setRegenAll] = useState(false);
   const [pickerAt, setPickerAt] = useState<{ slot: number; rect: DOMRect } | null>(null);
-  // Ids of speech lines currently being (re)generated by "全部配音", so each
-  // line's status row shows 生成中 for the duration of the batch.
+  // Ids of speech lines currently being (re)generated by "Voice all", so each
+  // line's status row shows the generating state for the duration of the batch.
   const [regeneratingIds, setRegeneratingIds] = useState<ReadonlySet<string>>(NO_IDS);
   const [ttsRefresh, setTtsRefresh] = useState(0); // bump → speech clips re-check audio status
   const reduce = useReducedMotion();
@@ -980,19 +1230,25 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
   // Apply an edit to the LATEST actions from the store (not the render-time
   // snapshot), so a concurrent agent/TTS update isn't reverted by a later UI
   // commit (drag / reorder / blur / delete).
-  const commit = useCallback(
+  const writeActions = useCallback(
     (updater: (cur: Action[]) => Action[]) => {
       const cur = useStageStore.getState().scenes.find((s) => s.id === sceneId)?.actions ?? [];
       useStageStore.getState().updateScene(sceneId, { actions: updater(cur) });
     },
     [sceneId],
   );
+  const commit = useCallback(
+    (updater: (cur: Action[]) => Action[]) => {
+      commitCourseEdit({}, () => writeActions(updater));
+    },
+    [writeActions],
+  );
 
   // Regenerate TTS for every speech line in the scene, then stamp audioIds.
   // Reads the latest actions from the store at each step so a concurrent edit
   // isn't clobbered, and stamps by id (index-stale-safe).
   const regenerateAllAudio = useCallback(async () => {
-    if (regenAll) return;
+    if (regenAll || !stageId) return;
     const latest = () => useStageStore.getState().scenes.find((s) => s.id === sceneId);
     const speeches = (latest()?.actions ?? []).filter(
       (a) => a.type === 'speech' && ((a as { text?: string }).text ?? '').trim(),
@@ -1003,90 +1259,30 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
     // Light up every queued line's status row up front (they're all about to be
     // synthesized), cleared together in the finally once the batch settles.
     setRegeneratingIds(new Set(speeches.map((a) => a.id).filter(Boolean) as string[]));
-    // Stamp audioId only for lines that actually synthesized — a skipped/failed
-    // line must not get an id pointing at a blob that was never written.
-    const okIds = new Set<string>();
     try {
-      for (const a of speeches) {
-        if (!a.id) continue;
+      for (const queued of speeches) {
+        if (useStageStore.getState().stage?.id !== stageId) break;
+        if (!queued.id) continue;
         try {
-          const id = await regenerateSpeechAudio(
-            order,
-            { id: a.id, text: (a as { text?: string }).text ?? '' },
-            language,
+          const liveAction = latest()?.actions?.find(
+            (action) => action.type === 'speech' && action.id === queued.id,
           );
-          if (id) okIds.add(a.id);
+          if (!liveAction || liveAction.type !== 'speech') continue;
+          const id = await regenerateSpeechAudio(latest()?.order ?? order, liveAction, language);
+          if (id) await stampGeneratedAudio(stageId, sceneId, liveAction, id);
         } catch {
           /* skip a failed line, keep going */
         }
-      }
-      if (okIds.size > 0) {
-        commit((cur) => {
-          let next = cur;
-          for (const a of cur) {
-            if (a.type === 'speech' && a.id && okIds.has(a.id))
-              next = setAudioIdById(next, a.id, speechAudioId(order, a.id));
-          }
-          return next;
-        });
       }
     } finally {
       setRegenAll(false);
       setRegeneratingIds(NO_IDS);
       // Always re-check every line's audio at batch end — even when nothing
       // synthesized — so each SpeechTtsBar resolves its status (and clears its
-      // batchPending flag) instead of getting stuck in 生成中.
+      // batchPending flag) instead of getting stuck in the generating state.
       setTtsRefresh((n) => n + 1);
     }
-  }, [regenAll, sceneId, language, commit]);
-
-  // Height drag-resize (top edge).
-  const sectionRef = useRef<HTMLElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const panViewport = (dir: -1 | 1) =>
-    scrollRef.current?.scrollBy({ left: dir * 280, behavior: 'smooth' });
-  const [height, setHeight] = useState(DEFAULT_H);
-  const resizeRef = useRef<{
-    startY: number;
-    startH: number;
-    lastH: number;
-    pointerId: number;
-  } | null>(null);
-  const onResizeStart = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>) => {
-      const startH = sectionRef.current?.getBoundingClientRect().height ?? height;
-      resizeRef.current = { startY: e.clientY, startH, lastH: startH, pointerId: e.pointerId };
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        /* best effort */
-      }
-      document.body.style.cursor = 'row-resize';
-    },
-    [height],
-  );
-  const onResizeMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const d = resizeRef.current;
-    if (!d || e.pointerId !== d.pointerId) return;
-    const next = Math.min(MAX_H, Math.max(MIN_H, d.startH + (d.startY - e.clientY)));
-    d.lastH = next;
-    if (sectionRef.current) sectionRef.current.style.height = `${next}px`;
-  }, []);
-  const onResizeEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const d = resizeRef.current;
-    if (!d || e.pointerId !== d.pointerId) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      /* may already be released */
-    }
-    setHeight(d.lastH);
-    resizeRef.current = null;
-    document.body.style.cursor = '';
-  }, []);
-
-  const newId = () =>
-    typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `a-${Date.now()}`;
+  }, [regenAll, stageId, sceneId, language]);
 
   // Insert path for the ActionPicker (header pill / inline "+" drop-zone
   // buttons): appends a discussion (terminal, at-most-one) or inserts an
@@ -1094,16 +1290,18 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
   // always stays last.
   const insertActionAt = useCallback(
     (type: PickerType, slot: number) => {
-      const id = newId();
+      const id = nanoid();
+      setRevealId(id);
+      // A new card is no use behind a folded dock.
+      expandDock();
       if (type === 'discussion') {
         commit((cur) => appendDiscussion(cur, id));
         return;
       }
       const action = makeAction(type, id);
       commit((cur) => insertAt(cur, clampInsertSlot(cur, slot), action));
-      if (type === 'speech') setFocusId(id);
     },
-    [commit],
+    [commit, expandDock],
   );
 
   const handleDrop = useCallback(
@@ -1117,9 +1315,6 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
     [commit],
   );
 
-  const speechCount = actions.filter((a) => a.type === 'speech').length;
-  const cueCount = actions.length - speechCount;
-
   // A discussion is pinned at the end (at most one), so ordinary actions can move
   // right only up to the slot before it; the discussion node itself can't move.
   const discussionPresent = hasDiscussion(actions);
@@ -1131,103 +1326,91 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
     return { action, index, key: (action.id ?? `a-${index}`) as string, speechIndex };
   });
 
-  return (
-    <section
-      ref={sectionRef}
-      style={{ height: lineMode ? LINE_H : height }}
-      className="relative flex flex-col border-t border-gray-100 bg-white/80 backdrop-blur-xl dark:border-gray-800 dark:bg-slate-900/80"
-    >
-      {!lineMode && (
-        <div
-          onPointerDown={onResizeStart}
-          onPointerMove={onResizeMove}
-          onPointerUp={onResizeEnd}
-          onPointerCancel={onResizeEnd}
-          className="group absolute inset-x-0 top-0 z-10 h-1.5 cursor-row-resize touch-none transition-colors hover:bg-violet-400/30 active:bg-violet-500/50 dark:hover:bg-violet-500/30"
-        >
-          <div className="absolute left-1/2 top-[3px] h-0.5 w-9 -translate-x-1/2 rounded-full bg-gray-300 transition-colors group-hover:bg-violet-400 dark:bg-gray-600 dark:group-hover:bg-violet-500" />
-        </div>
-      )}
-
-      <div className="flex h-10 shrink-0 items-center gap-2.5 px-6">
+  // The timeline's own actions, in the dock's control bar: its left flank, where
+  // playback has the volume and the speed.
+  const barActions = (
+    <>
+      <DockBarTip label={t('edit.timeline.addAction')}>
         <button
           type="button"
-          onClick={() => setLineMode((v) => !v)}
-          className="flex items-center gap-2.5"
+          data-testid="edit-add-action"
+          aria-haspopup="menu"
+          onClick={(e) => {
+            const slot = discussionPresent ? actions.length - 1 : actions.length;
+            setPickerAt({ slot, rect: e.currentTarget.getBoundingClientRect() });
+          }}
+          aria-label={t('edit.timeline.addAction')}
+          className={cn(DOCK_BAR_ACTION, 'w-8 gap-px')}
         >
-          <span className="size-1.5 rounded-full bg-primary" />
-          <span className="text-[12px] font-medium tracking-[0.18em] text-foreground/80">
-            {t('edit.timeline.title')}
-          </span>
+          <Plus className="size-3.5" />
+          <ChevronDown className="size-2.5 opacity-60" />
         </button>
-
-        {!lineMode && (
+      </DockBarTip>
+      {ttsActive && mayGenerate ? (
+        <DockBarTip label={t('edit.timeline.regenAllTts')}>
           <button
             type="button"
-            onClick={(e) => {
-              const slot = discussionPresent ? actions.length - 1 : actions.length;
-              setPickerAt({ slot, rect: e.currentTarget.getBoundingClientRect() });
-            }}
-            className="ml-3 inline-flex items-center gap-1 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15"
-          >
-            <Plus className="size-3" />
-            {t('edit.timeline.addAction')}
-            <ChevronDown className="size-3 opacity-70" />
-          </button>
-        )}
-
-        {!lineMode && ttsActive && (
-          <button
-            type="button"
+            data-testid="edit-voice-all"
             onClick={regenerateAllAudio}
             disabled={regenAll}
-            title={t('edit.timeline.regenAllTts')}
             aria-label={t('edit.timeline.regenAllTts')}
-            className="ml-1.5 inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/30 hover:text-foreground disabled:opacity-50"
+            className={cn(DOCK_BAR_ACTION, 'w-6')}
           >
-            <RefreshCw className={cn('size-3', regenAll && 'animate-spin')} />
-            {t('edit.timeline.voiceAll')}
+            <AudioLines className={cn('size-3.5', regenAll && 'animate-pulse')} />
           </button>
-        )}
+        </DockBarTip>
+      ) : null}
+    </>
+  );
 
-        <span className="ml-auto font-mono text-[11px] tabular-nums text-muted-foreground/60">
-          {t('edit.timeline.counts', { speech: speechCount, cue: cueCount })}
-        </span>
-        {/* pan the timeline viewport left/right */}
-        {!lineMode && (
-          <div className="ml-1 flex items-center border-l border-gray-200/70 pl-1 dark:border-gray-700/60">
-            <button
-              type="button"
-              onClick={() => panViewport(-1)}
-              title={t('edit.timeline.panLeft')}
-              aria-label={t('edit.timeline.panLeft')}
-              className="grid size-7 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <ChevronsLeft className="size-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => panViewport(1)}
-              title={t('edit.timeline.panRight')}
-              aria-label={t('edit.timeline.panRight')}
-              className="grid size-7 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <ChevronsRight className="size-4" />
-            </button>
-          </div>
-        )}
-        <button
-          type="button"
-          onClick={() => setLineMode((v) => !v)}
-          title={lineMode ? t('edit.timeline.expandTrack') : t('edit.timeline.collapseAxis')}
-          aria-label={lineMode ? t('edit.timeline.expandTrack') : t('edit.timeline.collapseAxis')}
-          className="ml-1 grid size-7 place-items-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground"
-        >
-          {lineMode ? <UnfoldVertical className="size-4" /> : <FoldVertical className="size-4" />}
-        </button>
-      </div>
+  // What was just added: bring it into view, ready to type in, and say which it is.
+  useEffect(() => {
+    if (!revealId) return;
+    setRevealId(null);
+    const track = trackRef.current;
+    const card = track?.querySelector<HTMLElement>(
+      `[data-action-key="${CSS.escape(revealId)}"] [data-cue-card]`,
+    );
+    if (!track || !card) return;
+    const box = track.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    const left = revealScrollLeft({
+      scrollLeft: track.scrollLeft,
+      trackLeft: box.left,
+      trackWidth: box.width,
+      cardLeft: rect.left,
+      cardWidth: rect.width,
+    });
+    const smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (left !== track.scrollLeft) {
+      track.scrollTo({ left, behavior: smooth ? 'smooth' : 'auto' });
+    }
+    card.querySelector<HTMLElement>('textarea')?.focus({ preventScroll: true });
+    card.animate?.(
+      [
+        { boxShadow: '0 0 0 2px rgb(139 92 246 / 0.6)' },
+        { boxShadow: '0 0 0 2px rgb(139 92 246 / 0)' },
+      ],
+      { duration: 1400, easing: 'ease-out' },
+    );
+  }, [revealId, actions]);
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-auto overflow-y-hidden">
+  /** A mouse wheel has no sideways: over the track it scrolls the track. */
+  const onTrackWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    const field = event.target instanceof HTMLTextAreaElement ? event.target : null;
+    if (field && field.scrollHeight > field.clientHeight) return;
+    event.currentTarget.scrollLeft += event.deltaY;
+  };
+
+  return (
+    <>
+      {dockBarSlot ? createPortal(barActions, dockBarSlot) : barActions}
+      <div
+        ref={trackRef}
+        onWheel={onTrackWheel}
+        className="min-h-0 flex-1 overflow-x-auto overflow-y-hidden [scrollbar-width:thin]"
+      >
         <div className="relative h-full min-w-max">
           {/* the timeline axis (top) — nodes hang below it; hidden when empty
                 so the placeholder hint doesn't collide with the line */}
@@ -1237,7 +1420,7 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
               style={{ top: AXIS_FROM_TOP - 1, height: 2 }}
             />
           )}
-          <div className="relative flex h-full items-stretch px-3.5">
+          <div className="relative flex h-full items-stretch px-3.5 pb-1">
             {actions.length === 0 && (
               <span className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-[12px] text-muted-foreground/60">
                 {t('edit.timeline.emptyHint')}
@@ -1266,9 +1449,17 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
                 setDragOver(null);
               };
               const onPick = () =>
-                useCanvasStore
-                  .getState()
-                  .setPickTarget({ sceneId, actionId: key, cueType: action.type });
+                useCanvasStore.getState().setPickTarget(
+                  useStageStore.getState().stage?.id
+                    ? {
+                        purpose: 'cue',
+                        stageId: useStageStore.getState().stage!.id,
+                        sceneId,
+                        actionId: key,
+                        cueType: action.type,
+                      }
+                    : null,
+                );
               const dot = (
                 <NodeDot
                   action={action}
@@ -1280,7 +1471,7 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
                 />
               );
               return (
-                <div key={key} className="relative flex h-full items-stretch">
+                <div key={key} data-action-key={key} className="relative flex h-full items-stretch">
                   <motion.div
                     initial={reduce ? false : { opacity: 0, y: -6 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -1290,92 +1481,91 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
                       ease: 'easeOut',
                     }}
                     className="flex h-full flex-col items-center"
-                    style={{ paddingTop: AXIS_FROM_TOP - 12 }}
+                    style={{ paddingTop: AXIS_FROM_TOP - 10 }}
                   >
-                    {lineMode ? (
-                      <div className="w-9">{dot}</div>
-                    ) : (
-                      <>
-                        {dot}
-                        <div className="my-1 h-2.5 w-px bg-border" />
-                        <div className="min-h-0 w-full flex-1">
-                          {action.type === 'speech' ? (
-                            <SpeechClip
-                              text={(action as { text?: string }).text ?? ''}
-                              index={si}
-                              actionId={key}
-                              audioId={(action as { audioId?: string }).audioId}
-                              sceneOrder={sceneOrder}
-                              language={language}
-                              ttsActive={ttsActive}
-                              audioUrl={(action as { audioUrl?: string }).audioUrl}
-                              ttsRefresh={ttsRefresh}
-                              regenerating={regeneratingIds.has(key)}
-                              autoFocus={key === focusId}
-                              onFocused={() => setFocusId(null)}
-                              onCommit={(text) => {
-                                // Editing the text invalidates any cached audio
-                                // (the blob is keyed by order+id, not text), so
-                                // drop the stamped fields and delete the blob —
-                                // the line then reads as un-voiced until regen.
-                                const prevAudioId = (action as { audioId?: string }).audioId;
-                                commit((cur) => setSpeechTextClearAudioById(cur, key, text));
-                                // Re-check status only AFTER the blob is gone, so
-                                // the status row can't race the async delete and
-                                // briefly still read "voiced".
-                                void discardSpeechAudio(sceneOrder, {
-                                  id: key,
-                                  audioId: prevAudioId,
-                                }).finally(() => setTtsRefresh((n) => n + 1));
-                              }}
-                              onGenerated={() =>
-                                commit((cur) =>
-                                  setAudioIdById(cur, key, speechAudioId(sceneOrder, key)),
-                                )
-                              }
-                              onDelete={() => commit((cur) => removeById(cur, key))}
-                              onMoveLeft={() => commit((cur) => moveByIdDir(cur, key, -1))}
-                              onMoveRight={() => commit((cur) => moveByIdDir(cur, key, 1))}
-                              canMoveLeft={index > 0}
-                              canMoveRight={index < lastMovableIndex}
-                              onDragStart={onDragStart}
-                              onDragEnd={onDragEnd}
-                            />
-                          ) : isDiscussion ? (
-                            <DiscussionClip
-                              topic={(action as DiscussionAction).topic ?? ''}
-                              prompt={(action as DiscussionAction).prompt ?? ''}
-                              agentId={(action as DiscussionAction).agentId ?? ''}
-                              agents={discussionAgents}
-                              onTopicChange={(v) =>
-                                commit((cur) => setDiscussionTopicById(cur, key, v))
-                              }
-                              onPromptChange={(v) =>
-                                commit((cur) => setDiscussionPromptById(cur, key, v))
-                              }
-                              onAgentChange={(v) =>
-                                commit((cur) => setDiscussionAgentById(cur, key, v))
-                              }
-                              onDelete={() => commit((cur) => removeById(cur, key))}
-                            />
-                          ) : (
-                            <CueMarker
-                              action={action}
-                              elements={sceneElements}
-                              onTip={setTip}
-                              onDelete={() => commit((cur) => removeById(cur, key))}
-                              onPick={onPick}
-                              onMoveLeft={() => commit((cur) => moveByIdDir(cur, key, -1))}
-                              onMoveRight={() => commit((cur) => moveByIdDir(cur, key, 1))}
-                              canMoveLeft={index > 0}
-                              canMoveRight={index < lastMovableIndex}
-                              onDragStart={onDragStart}
-                              onDragEnd={onDragEnd}
-                            />
-                          )}
-                        </div>
-                      </>
-                    )}
+                    <div className="relative">
+                      {dot}
+                      {action.type === 'speech' ? (
+                        <span
+                          data-testid="speech-number"
+                          // The axis runs behind it; the dock's own ground lets the digits read.
+                          className="absolute left-full top-1/2 ml-1 -translate-y-1/2 rounded-sm bg-[#fdfdfd] px-0.5 font-mono text-[10px] font-semibold leading-[14px] tabular-nums text-muted-foreground dark:bg-[#182332]"
+                        >
+                          {String(si).padStart(2, '0')}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="my-px h-1 w-px bg-border" />
+                    <div className="min-h-0 w-full flex-1">
+                      {action.type === 'speech' ? (
+                        <SpeechClip
+                          text={(action as { text?: string }).text ?? ''}
+                          actionId={key}
+                          audioId={(action as { audioId?: string }).audioId}
+                          audioUrl={(action as { audioUrl?: string }).audioUrl}
+                          audioInvalidated={
+                            (action as { audioInvalidated?: boolean }).audioInvalidated
+                          }
+                          sceneOrder={sceneOrder}
+                          language={language}
+                          ttsActive={ttsActive}
+                          ttsRefresh={ttsRefresh}
+                          regenerating={regeneratingIds.has(key)}
+                          onCommit={(text) => {
+                            // The new wording has no audio until regenerated. The old
+                            // clip's local copy stays: an undo brings its reference
+                            // back, and nothing resolves it while the line names no id.
+                            commit((cur) => setSpeechTextClearAudioById(cur, key, text));
+                            setTtsRefresh((n) => n + 1);
+                          }}
+                          onGenerated={async (assetId, sourceText) => {
+                            if (!stageId) return;
+                            const source = { ...action, text: sourceText };
+                            await stampGeneratedAudio(stageId, sceneId, source, assetId);
+                          }}
+                          onDelete={() => {
+                            commit((cur) => removeById(cur, key));
+                          }}
+                          onMoveLeft={() => commit((cur) => moveByIdDir(cur, key, -1))}
+                          onMoveRight={() => commit((cur) => moveByIdDir(cur, key, 1))}
+                          canMoveLeft={index > 0}
+                          canMoveRight={index < lastMovableIndex}
+                          onDragStart={onDragStart}
+                          onDragEnd={onDragEnd}
+                        />
+                      ) : isDiscussion ? (
+                        <DiscussionClip
+                          topic={(action as DiscussionAction).topic ?? ''}
+                          prompt={(action as DiscussionAction).prompt ?? ''}
+                          agentId={(action as DiscussionAction).agentId ?? ''}
+                          agents={discussionAgents}
+                          onTopicChange={(v) =>
+                            commit((cur) => setDiscussionTopicById(cur, key, v))
+                          }
+                          onPromptChange={(v) =>
+                            commit((cur) => setDiscussionPromptById(cur, key, v))
+                          }
+                          onAgentChange={(v) =>
+                            commit((cur) => setDiscussionAgentById(cur, key, v))
+                          }
+                          onDelete={() => commit((cur) => removeById(cur, key))}
+                        />
+                      ) : (
+                        <CueMarker
+                          action={action}
+                          elements={sceneElements}
+                          onTip={setTip}
+                          onDelete={() => commit((cur) => removeById(cur, key))}
+                          onPick={onPick}
+                          onMoveLeft={() => commit((cur) => moveByIdDir(cur, key, -1))}
+                          onMoveRight={() => commit((cur) => moveByIdDir(cur, key, 1))}
+                          canMoveLeft={index > 0}
+                          canMoveRight={index < lastMovableIndex}
+                          onDragStart={onDragStart}
+                          onDragEnd={onDragEnd}
+                        />
+                      )}
+                    </div>
                   </motion.div>
                   <DropZone
                     active={dragOver === index + 1}
@@ -1402,6 +1592,6 @@ export function ActionsBar({ sceneId }: { sceneId: string }) {
           onClose={() => setPickerAt(null)}
         />
       )}
-    </section>
+    </>
   );
 }

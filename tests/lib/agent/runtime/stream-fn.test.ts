@@ -1,8 +1,14 @@
 /**
  * Tests for the promoted stream-fn adapter — `toModelMessages` conversion.
  */
+import { MockLanguageModelV3 } from 'ai/test';
 import { describe, it, expect } from 'vitest';
-import { toModelMessages, createPartMapper } from '@/lib/agent/runtime/stream-fn';
+import {
+  toModelMessages,
+  createPartMapper,
+  createCallLlmStreamFn,
+} from '@/lib/agent/runtime/stream-fn';
+import { getModel } from '@/lib/ai/providers';
 import type { ToolCallProviderMetadata } from '@/lib/agent/runtime/provider-metadata';
 import type {
   AssistantMessage,
@@ -45,6 +51,29 @@ describe('createPartMapper — reasoning/thinking channel', () => {
     expect(types).toEqual(['thinking_start', 'thinking_delta', 'thinking_delta']);
     expect(partial.content).toHaveLength(1);
     expect(partial.content[0]).toEqual({ type: 'thinking', thinking: 'We think' });
+  });
+
+  it('replays a reasoning item with encrypted content even without a visible summary', () => {
+    const partial = emptyPartial();
+    const mapper = createPartMapper(partial, () => {}, { keepReasoningMetadata: true });
+    const providerMetadata = { openai: { itemId: 'rs_1', reasoningEncryptedContent: 'opaque' } };
+    mapper.handle({ type: 'reasoning-start' });
+    mapper.handle({ type: 'reasoning-end', providerMetadata });
+    expect(toModelMessages([partial], { includeReasoning: true })).toMatchObject([
+      {
+        content: [{ type: 'reasoning', text: '', providerOptions: providerMetadata }],
+      },
+    ]);
+  });
+
+  it('adds no block for reasoning metadata a model will not replay', () => {
+    const partial = emptyPartial();
+    const mapper = createPartMapper(partial, () => {});
+    mapper.handle({
+      type: 'reasoning-end',
+      providerMetadata: { openai: { itemId: 'rs_1', reasoningEncryptedContent: null } },
+    });
+    expect(partial.content).toEqual([]);
   });
 
   it('emits thinking_end with the full reasoning when the reasoning part ends', () => {
@@ -247,5 +276,207 @@ describe('toModelMessages', () => {
     expect(content[0].toolCallId).toBe('call-1');
     expect(content[0].toolName).toBe('myTool');
     expect(content[0].output).toEqual({ type: 'text', value: 'result text' });
+  });
+
+  it('encodes failed toolResult content as AI SDK error-text', () => {
+    const messages: PiMessage[] = [
+      {
+        role: 'toolResult',
+        toolCallId: 'call-error',
+        toolName: 'myTool',
+        content: [{ type: 'text', text: 'failure detail' }],
+        isError: true,
+        timestamp: 0,
+      },
+    ];
+
+    const result = toModelMessages(messages);
+    const content = (result[0] as { content: Array<Record<string, unknown>> }).content;
+
+    expect(content[0].output).toEqual({ type: 'error-text', value: 'failure detail' });
+  });
+});
+
+describe('createCallLlmStreamFn — reasoning round-trip on the driver wire', () => {
+  function sseBody(chunks: unknown[]): Response {
+    const encoder = new TextEncoder();
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+          }
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      }),
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+  }
+
+  function chunk(delta: Record<string, unknown>, finishReason: string | null = null) {
+    return {
+      id: 'chatcmpl-driver',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'deepseek-v4-pro',
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    };
+  }
+
+  function priorTurnMessages(): PiMessage[] {
+    return [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'find it' }],
+        timestamp: 0,
+      },
+      {
+        ...emptyPartial(),
+        content: [
+          { type: 'thinking', thinking: 'use the lookup tool' },
+          { type: 'toolCall', id: 'call-1', name: 'lookup', arguments: {} },
+        ],
+      } as PiMessage,
+      {
+        role: 'toolResult',
+        toolCallId: 'call-1',
+        toolName: 'lookup',
+        content: [{ type: 'text', text: '{"found":true}' }],
+        isError: false,
+        timestamp: 0,
+      } as PiMessage,
+    ];
+  }
+
+  function emptyThinkingTurnMessages(): PiMessage[] {
+    return [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'find it' }],
+        timestamp: 0,
+      },
+      {
+        ...emptyPartial(),
+        content: [
+          { type: 'thinking', thinking: '' },
+          { type: 'toolCall', id: 'call-1', name: 'lookup', arguments: {} },
+        ],
+      } as PiMessage,
+      {
+        role: 'toolResult',
+        toolCallId: 'call-1',
+        toolName: 'lookup',
+        content: [{ type: 'text', text: '{"found":true}' }],
+        isError: false,
+        timestamp: 0,
+      } as PiMessage,
+    ];
+  }
+
+  async function driveDeepseekTurn(
+    thinkingConfig?: { enabled?: boolean },
+    messages: PiMessage[] = priorTurnMessages(),
+  ) {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requestBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return sseBody([chunk({ content: 'done' }), chunk({}, 'stop')]);
+    }) as typeof globalThis.fetch;
+
+    try {
+      const { model } = getModel({
+        providerId: 'deepseek',
+        modelId: 'deepseek-v4-pro',
+        apiKey: 'sk-test',
+      });
+      const streamFn = createCallLlmStreamFn({
+        languageModel: model,
+        thinkingConfig,
+        omitMaxOutputTokens: true,
+      });
+      const stream = streamFn(
+        { id: 'maic-connector' } as never,
+        { systemPrompt: 'sys', messages },
+        undefined,
+      );
+      for await (const _event of stream as unknown as AsyncIterable<unknown>) {
+        void _event;
+      }
+      return requestBodies;
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
+  it('carries the prior thinking block as reasoning_content when thinking is on', async () => {
+    const requestBodies = await driveDeepseekTurn({ enabled: true });
+
+    expect(requestBodies).toHaveLength(1);
+    const assistant = (requestBodies[0]?.messages as Array<Record<string, unknown>>).find(
+      (message) => message.role === 'assistant',
+    );
+    expect(assistant?.reasoning_content).toBe('use the lookup tool');
+  });
+
+  it('strips the private marker instead of shipping it on a disabled turn', async () => {
+    const requestBodies = await driveDeepseekTurn({ enabled: false });
+
+    expect(requestBodies).toHaveLength(1);
+    const assistant = (requestBodies[0]?.messages as Array<Record<string, unknown>>).find(
+      (message) => message.role === 'assistant',
+    );
+    expect(assistant?.reasoning_content).toBeUndefined();
+    expect(String(assistant?.content ?? '')).not.toContain('openmaic:kimi-reasoning');
+  });
+
+  it('round-trips an empty prior thinking block as an empty field without the marker', async () => {
+    const requestBodies = await driveDeepseekTurn({ enabled: true }, emptyThinkingTurnMessages());
+
+    expect(requestBodies).toHaveLength(1);
+    const assistant = (requestBodies[0]?.messages as Array<Record<string, unknown>>).find(
+      (message) => message.role === 'assistant',
+    );
+    expect(assistant?.reasoning_content).toBe('');
+    expect(String(assistant?.content ?? '')).not.toContain('openmaic:kimi-reasoning');
+  });
+
+  it('drops an empty prior thinking block without a trace on a disabled turn', async () => {
+    const requestBodies = await driveDeepseekTurn({ enabled: false }, emptyThinkingTurnMessages());
+
+    expect(requestBodies).toHaveLength(1);
+    const assistant = (requestBodies[0]?.messages as Array<Record<string, unknown>>).find(
+      (message) => message.role === 'assistant',
+    );
+    expect(assistant?.reasoning_content).toBeUndefined();
+    expect(String(assistant?.content ?? '')).not.toContain('openmaic:kimi-reasoning');
+  });
+});
+
+describe('createCallLlmStreamFn — a failed request', () => {
+  it('reports the failure without the key and the address it went to', async () => {
+    const reported: unknown[] = [];
+    const streamFn = createCallLlmStreamFn({
+      languageModel: new MockLanguageModelV3({
+        doStream: async () => {
+          throw new Error('Incorrect API key sk-secret-1 at https://models.example.test/v1');
+        },
+      }),
+      connections: [{ apiKey: 'sk-secret-1', baseUrl: 'https://models.example.test/v1' }],
+      onError: (error) => reported.push(error),
+    });
+    const events: AssistantMessageEvent[] = [];
+    for await (const event of streamFn(
+      { id: 'maic-connector' } as never,
+      { messages: [{ role: 'user', content: 'Go', timestamp: 0 }] },
+      undefined,
+    ) as unknown as AsyncIterable<AssistantMessageEvent>) {
+      events.push(event);
+    }
+    const text = 'Incorrect API key [key] at [address]';
+    expect(events.at(-1)).toMatchObject({ type: 'error', error: { errorMessage: text } });
+    expect(reported).toMatchObject([{ message: text }]);
   });
 });

@@ -1,3 +1,4 @@
+import type { InteractiveStateEvidence } from '@/lib/interactive/chat-observation';
 /**
  * Shared Type Definitions for Multi-Agent Orchestration
  *
@@ -7,7 +8,6 @@
 
 import type { UIMessage } from 'ai';
 import type { CleanupSource } from '@/lib/playback/auto-resume';
-import type { ThinkingConfig } from './provider';
 
 // Session Types
 export type SessionType = 'qa' | 'discussion' | 'lecture';
@@ -22,7 +22,13 @@ export type SessionStatus =
 /**
  * Metadata attached to chat messages
  */
-export interface ChatMessageMetadata {
+/** Actual server transcription calls used to compose a learner message. */
+export interface ChatInputAttribution {
+  inputSource?: 'speech';
+  transcriptionCallIds?: readonly string[];
+}
+
+export interface ChatMessageMetadata extends ChatInputAttribution {
   senderName?: string;
   senderAvatar?: string;
   originalRole?: 'teacher' | 'agent' | 'user';
@@ -305,6 +311,32 @@ export interface DirectorState {
   whiteboardLedger: WhiteboardActionRecord[];
 }
 
+/** Browser-selected identity for one PPT element. Content is resolved by the Host. */
+export interface SlideElementReference {
+  kind: 'slide_element';
+  sceneId: string;
+  elementId: string;
+}
+
+/** Browser-selected identity for one source-authored Interactive DOM component. */
+export interface InteractiveComponentReference {
+  kind: 'interactive_component';
+  sceneId: string;
+  selector: string;
+}
+
+/** Identity only; content is resolved from this request's Stage snapshot. */
+export interface WhiteboardElementReference {
+  kind: 'whiteboard_element';
+  whiteboardId: string;
+  elementId: string;
+}
+
+export type ElementReference =
+  | SlideElementReference
+  | InteractiveComponentReference
+  | WhiteboardElementReference;
+
 /**
  * Request body for the stateless chat API
  * All state is sent from the client on each request
@@ -321,6 +353,8 @@ export interface StatelessChatRequest {
     currentSceneId: string | null;
     mode: StageMode;
     whiteboardOpen: boolean;
+    /** Browser-owned manual visibility revision captured for this request. */
+    whiteboardManualVisibilityRevision?: number;
     /**
      * Post-submit quiz state for the CURRENT scene, hydrated by the client
      * from localStorage when the active scene is a graded quiz. Lets the
@@ -335,12 +369,16 @@ export interface StatelessChatRequest {
       results: Array<{
         questionId: string;
         correct: boolean | null;
-        status: 'correct' | 'incorrect';
+        status: 'correct' | 'incorrect' | 'ungraded';
         earned: number;
         aiComment?: string;
       }>;
     };
   };
+  /** Optional Pi-only, identity-only reference to one classroom component. */
+  elementReference?: ElementReference;
+  /** Request-scoped browser evidence, never a tool permission or static definition. */
+  interactiveState?: InteractiveStateEvidence;
   /** Agent configuration */
   config: {
     agentIds: string[];
@@ -364,10 +402,6 @@ export interface StatelessChatRequest {
       isGenerated?: boolean;
       boundStageId?: string;
     }>;
-    /** Pi PoC: max child agent turns in one server-side loop. */
-    piMaxAgentTurns?: number;
-    /** Pi PoC: max emitted actions per child agent turn. */
-    piMaxActionsPerAgent?: number;
     /** Pi PoC: opt in to whiteboard tools; defaults off to keep the first A/B pass comparable. */
     piEnableWhiteboardTools?: boolean;
   };
@@ -380,19 +414,6 @@ export interface StatelessChatRequest {
     nickname?: string;
     bio?: string;
   };
-  /** OpenAI-compatible API credentials */
-  apiKey: string;
-  baseUrl?: string;
-  model?: string;
-  providerType?: string;
-  /**
-   * Opt-in: enable provider-side thinking for this request. Default is
-   * `{ enabled: false }` (low-latency chat). Eval harness sets this to
-   * `{ enabled: true }` when `EVAL_ENABLE_THINKING=1`.
-   */
-  thinking?: ThinkingConfig;
-  /** UI-selected per-model thinking config. Takes precedence over `thinking`. */
-  thinkingConfig?: ThinkingConfig;
 }
 
 /**
@@ -437,13 +458,25 @@ export type StatelessEvent =
       type: 'thinking';
       data: { stage: 'director' | 'agent_loading'; agentId?: string };
     }
-  | { type: 'cue_user'; data: { fromAgentId?: string; prompt?: string } }
+  | {
+      type: 'whiteboard';
+      data:
+        | {
+            kind: 'open' | 'close';
+            stageId: string;
+            manualVisibilityRevision: number;
+          }
+        | { kind: 'projection'; stageId: string; lastSeq: number };
+    }
+  | { type: 'cue_user'; data: { fromAgentId?: string; prompt?: string; options?: string[] } }
   | {
       type: 'done';
       data: {
         totalActions: number;
         totalAgents: number;
         agentHadContent?: boolean;
+        /** A teacher or assistant call this request failed or produced nothing visible. */
+        teachingAgentFailedOrEmpty?: boolean;
         cueUserReceived?: boolean;
         sessionClosed?: boolean;
         endReason?: string;
@@ -452,4 +485,12 @@ export type StatelessEvent =
         directorState?: DirectorState;
       };
     }
-  | { type: 'error'; data: { message: string } };
+  | {
+      type: 'error';
+      data: {
+        message: string;
+        errorCode?: string;
+        reason?: string;
+        messageKey?: string;
+      };
+    };

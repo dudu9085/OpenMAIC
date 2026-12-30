@@ -1,18 +1,33 @@
+import { addressed, hidingConnections } from '@/lib/server/connection-text';
+import { retiredProviderFieldsResponse } from '@/lib/server/retired-provider-fields';
+import { Readable } from 'node:stream';
 import { NextRequest } from 'next/server';
-import {
-  isServerConfiguredProvider,
-  resolvePDFApiKey,
-  resolvePDFBaseUrl,
-} from '@/lib/server/provider-config';
 import type { PDFProviderId } from '@/lib/pdf/types';
 import type { ParsedPdfContent } from '@/lib/types/pdf';
 import { documentArtifactToParsedPdfContent, extractDocument } from '@/lib/document';
 import { createLogger } from '@/lib/logger';
-import { apiError, apiSuccess } from '@/lib/server/api-response';
-import { validateUrlForSSRF } from '@/lib/server/ssrf-guard';
+import { apiError } from '@/lib/server/api-response';
+import { jsonChunks } from '@/lib/server/json-chunks';
+import { isSelfContainedExtractor } from '@/lib/server/material-extraction/services';
+import { checkClientDocumentExtractorBaseUrl } from '@/lib/server/client-extractor-endpoint';
+import {
+  mediaResolutionResponse,
+  resolveMediaSlot,
+  type MediaConnection,
+} from '@/lib/server/model-config/media';
+import {
+  requestWorkspaceId,
+  SlotDisabledError,
+  SlotUnassignedError,
+} from '@/lib/server/model-config/runtime';
+import { withRequestServiceCaller } from '@/lib/server/service-calls/request';
 const log = createLogger('Parse PDF');
 
-export async function POST(req: NextRequest) {
+export function POST(req: NextRequest) {
+  return withRequestServiceCaller(req, () => handle(req));
+}
+
+async function handle(req: NextRequest): Promise<Response> {
   let pdfFileName: string | undefined;
   let resolvedProviderId: string | undefined;
   try {
@@ -27,34 +42,61 @@ export async function POST(req: NextRequest) {
     }
 
     const formData = await req.formData();
+    const providerIds = formData.getAll('providerId');
+    const onlySelfContainedExtractors = providerIds.every(
+      (id) => typeof id === 'string' && (!id.trim() || isSelfContainedExtractor(id)),
+    );
+    const retired = retiredProviderFieldsResponse(formData, [
+      'apiKey',
+      'baseUrl',
+      ...(!onlySelfContainedExtractors ? ['providerId'] : []),
+    ]);
+    if (retired) return retired;
     const pdfFile = formData.get('pdf') as File | null;
     const providerId = formData.get('providerId') as PDFProviderId | null;
-    const apiKey = formData.get('apiKey') as string | null;
-    const baseUrl = formData.get('baseUrl') as string | null;
 
     if (!pdfFile) {
       return apiError('MISSING_REQUIRED_FIELD', 400, 'No PDF file provided');
     }
 
-    // providerId is required from the client — no server-side store to fall back to
-    const effectiveProviderId = providerId || ('unpdf' as PDFProviderId);
     pdfFileName = pdfFile?.name;
-    resolvedProviderId = effectiveProviderId;
-
-    // Managed providers are admin-owned: ignore any client-sent key/baseUrl.
-    const managed = isServerConfiguredProvider('pdf', effectiveProviderId);
-    const clientBaseUrl = managed ? undefined : baseUrl || undefined;
-    if (clientBaseUrl && process.env.NODE_ENV === 'production') {
-      const ssrfError = await validateUrlForSSRF(clientBaseUrl);
-      if (ssrfError) {
-        return apiError('INVALID_URL', 403, ssrfError);
+    // Use the configured document service or fall back to the local parser.
+    // An explicit self-contained extractor (local parsing) needs no service
+    // and sends the file nowhere, whatever the slot names.
+    const selfContained = providerId && isSelfContainedExtractor(providerId) ? providerId : null;
+    let service: MediaConnection | undefined;
+    try {
+      if (!selfContained)
+        service = await resolveMediaSlot('document', {
+          workspaceId: await requestWorkspaceId(req),
+        });
+    } catch (error) {
+      if (!(error instanceof SlotDisabledError || error instanceof SlotUnassignedError)) {
+        const refused = mediaResolutionResponse(error, 'Document parsing');
+        if (refused) return refused;
+        throw error;
       }
     }
-
+    if (service && !service.managed && service.baseUrl && service.origin === 'configuration') {
+      const checked = await checkClientDocumentExtractorBaseUrl(
+        service.providerId as PDFProviderId,
+        service.baseUrl,
+      );
+      if (!checked.ok) return apiError('INVALID_URL', 403, checked.message);
+      service = { ...service, baseUrl: checked.baseUrl };
+    }
+    resolvedProviderId = selfContained ?? service?.providerId ?? 'unpdf';
     const config = {
-      providerId: effectiveProviderId,
-      apiKey: resolvePDFApiKey(effectiveProviderId, managed ? undefined : apiKey || undefined),
-      baseUrl: resolvePDFBaseUrl(effectiveProviderId, clientBaseUrl),
+      providerId: resolvedProviderId as PDFProviderId,
+      ...(service?.apiKey ? { apiKey: service.apiKey } : {}),
+      ...(service?.baseUrl ? { baseUrl: service.baseUrl } : {}),
+      ...(service?.credentials?.accessKeyId
+        ? {
+            accessKeyId: service.credentials.accessKeyId,
+            accessKeySecret: service.credentials.accessKeySecret,
+          }
+        : {}),
+      managed: service ? service.managed : true,
     };
 
     // Convert PDF to buffer
@@ -62,13 +104,17 @@ export async function POST(req: NextRequest) {
     const buffer = Buffer.from(arrayBuffer);
 
     // Route the existing PDF API through the document extraction boundary.
-    const artifact = await extractDocument({
-      buffer,
-      fileName: pdfFile.name,
-      fileSize: pdfFile.size,
-      mimeType: 'application/pdf',
-      config,
-    });
+    const connections = service ? [addressed('document', service.providerId, service)] : [];
+    const artifact = await hidingConnections(connections, () =>
+      extractDocument({
+        buffer,
+        fileName: pdfFile.name,
+        fileSize: pdfFile.size,
+        mimeType: 'application/pdf',
+        // A closed page needs no answer.
+        config: { ...config, signal: req.signal },
+      }),
+    );
     const result = documentArtifactToParsedPdfContent(artifact);
 
     // Add file metadata
@@ -82,7 +128,13 @@ export async function POST(req: NextRequest) {
       },
     };
 
-    return apiSuccess({ data: resultWithMetadata });
+    // Every image is in here three times: written piece by piece.
+    return new Response(
+      Readable.toWeb(
+        Readable.from(jsonChunks({ success: true, data: resultWithMetadata })),
+      ) as ReadableStream<Uint8Array>,
+      { headers: { 'content-type': 'application/json' } },
+    );
   } catch (error) {
     log.error(
       `PDF parsing failed [provider=${resolvedProviderId ?? 'unknown'}, file="${pdfFileName ?? 'unknown'}"]:`,

@@ -31,7 +31,7 @@ vi.mock('@/lib/pbl/v2/agents/evaluator', () => ({
   runMilestoneEvaluation: vi.fn(),
   runFinalEvaluation: vi.fn(),
 }));
-vi.mock('@/lib/pbl/v2/operations/quiz-snapshot', () => ({
+vi.mock('@/lib/pbl/v2/operations/runtime/quiz-snapshot', () => ({
   applyQuizSignalsToProject: vi.fn(() => ({ updated: false, tierChanged: false })),
 }));
 vi.mock('@/lib/logger', () => ({
@@ -53,6 +53,7 @@ describe('PBL v2 runtime routes forward MODEL_ROUTES stages', () => {
       model: {},
       thinkingConfig: undefined,
       modelInfo: null,
+      resolution: { registryId: 'openai' },
     });
   });
 
@@ -60,7 +61,6 @@ describe('PBL v2 runtime routes forward MODEL_ROUTES stages', () => {
     const { POST } = await import('@/app/api/pbl/v2/instructor/route');
     await POST(makeRequest({ project: { id: 'p' }, userMessage: 'hi' }));
     expect(mocks.resolveModelFromRequest).toHaveBeenCalledWith(
-      expect.anything(),
       expect.anything(),
       'pbl-v2-runtime:instructor',
     );
@@ -71,7 +71,6 @@ describe('PBL v2 runtime routes forward MODEL_ROUTES stages', () => {
     await POST(makeRequest({ project: { id: 'p' }, kind: 'final' }));
     expect(mocks.resolveModelFromRequest).toHaveBeenCalledWith(
       expect.anything(),
-      expect.anything(),
       'pbl-v2-runtime:evaluate',
     );
   });
@@ -81,7 +80,6 @@ describe('PBL v2 runtime routes forward MODEL_ROUTES stages', () => {
     await POST(makeRequest({ project: { id: 'p' }, phase: 'greeting' }));
     expect(mocks.resolveModelFromRequest).toHaveBeenCalledWith(
       expect.anything(),
-      expect.anything(),
       'pbl-v2-runtime:open-task',
     );
   });
@@ -90,7 +88,6 @@ describe('PBL v2 runtime routes forward MODEL_ROUTES stages', () => {
     const { POST } = await import('@/app/api/pbl/v2/simulator/route');
     await POST(makeRequest({ project: { id: 'p' }, userMessage: 'hi' }));
     expect(mocks.resolveModelFromRequest).toHaveBeenCalledWith(
-      expect.anything(),
       expect.anything(),
       'pbl-v2-runtime:simulator',
     );

@@ -29,6 +29,7 @@ import { createLogger } from '@/lib/logger';
 import { callLLM, streamLLM } from '@/lib/ai/llm';
 import type { ThinkingConfig } from '@/lib/types/provider';
 import { loadPBLV2Prompt } from '../prompts/loader';
+import { trimmedPBLText } from '../readers';
 
 import type {
   PBLProjectV2,
@@ -39,12 +40,14 @@ import type {
   PBLAgentThread,
 } from '../types';
 import type { PBLSSEEvent } from '../api/sse';
-import { recordEvent } from '../operations/engagement';
+import { streamPBLParts } from '../api/llm-stream';
+import { recordEvent } from '../operations/kernel/engagement';
 import {
   currentMicrotask,
   normalizeProjectRuntime,
   PBL_SIMULATOR_AGENT_ID,
-} from '../operations/progress';
+} from '../operations/kernel/progress';
+import { modelFailureEvent } from '../api/model-failure';
 
 const log = createLogger('PBL v2 Simulator');
 
@@ -103,7 +106,7 @@ export function buildSimulatorHistory(
     out.push({ role: 'system', content: `## Earlier in the scene\n${thread.earlierSummary}` });
   }
   for (const m of thread.messages.slice(-MAX_HISTORY_MESSAGES)) {
-    const content = m.content.trim();
+    const content = trimmedPBLText(m.content);
     if (!content) continue;
     if (m.roleType === 'user') out.push({ role: 'user', content });
     else if (m.roleType === 'simulator') out.push({ role: 'assistant', content });
@@ -135,15 +138,16 @@ export function buildSimulatorSystemPrompt(
     lines.push(`Who the learner is (the person you are talking to): ${scenario.learnerRole}`);
   }
   lines.push(`Current scene: ${milestone.title}`);
-  if (milestone.briefing?.trim())
-    lines.push(`What is happening right now: ${milestone.briefing.trim()}`);
+  const milestoneBriefing = trimmedPBLText(milestone.briefing);
+  if (milestoneBriefing) lines.push(`What is happening right now: ${milestoneBriefing}`);
   // Established facts of the current beat — the system narrator delivers
   // these to the learner; the character must stay 100% consistent with
   // them and must NEVER invent or contradict positions / cards / who did
   // what / whose turn it is. Pulls from the beat's narration + description
   // (the same concrete setup the learner sees), so the character can never
   // drift to a different version of the situation.
-  const established = [microtask?.narration?.trim(), microtask?.description?.trim()]
+  const established = [microtask?.narration, microtask?.description]
+    .map(trimmedPBLText)
     .filter(Boolean)
     .join(' ');
   if (established) {
@@ -163,10 +167,12 @@ export function buildSimulatorSystemPrompt(
   const cast = scenario.characters ?? [];
   for (const c of cast) {
     const parts: string[] = [];
-    if (c.persona?.trim()) parts.push(c.persona.trim());
-    if (c.situation?.trim()) parts.push(`Current situation: ${c.situation.trim()}`);
-    if (c.boundaries?.trim())
-      parts.push(`Hard boundaries you must never cross: ${c.boundaries.trim()}`);
+    const persona = trimmedPBLText(c.persona);
+    const situation = trimmedPBLText(c.situation);
+    const boundaries = trimmedPBLText(c.boundaries);
+    if (persona) parts.push(persona);
+    if (situation) parts.push(`Current situation: ${situation}`);
+    if (boundaries) parts.push(`Hard boundaries you must never cross: ${boundaries}`);
     lines.push(`- **${c.name}** — ${parts.join(' | ')}`);
   }
   if (cast.length === 1) {
@@ -182,7 +188,7 @@ export function buildSimulatorSystemPrompt(
   // makes the character pursue something, so the scene has momentum instead
   // of flat Q&A. It is a motive to act on, NEVER a line to say, narrate,
   // evaluate, or coach (that would break role purity).
-  const objective = microtask?.characterObjective?.trim();
+  const objective = trimmedPBLText(microtask?.characterObjective);
   if (objective) {
     lines.push(
       '',
@@ -212,8 +218,10 @@ export function buildNarratorSystemPrompt(
   if (scenario.rules) lines.push(`Rules of this world: ${scenario.rules}`);
   if (scenario.learnerRole) lines.push(`The learner's role in the scene: ${scenario.learnerRole}`);
   lines.push(`Current scene: ${milestone.title}`);
-  if (milestone.briefing?.trim()) lines.push(`What is happening: ${milestone.briefing.trim()}`);
-  const established = [microtask?.narration?.trim(), microtask?.description?.trim()]
+  const milestoneBriefing = trimmedPBLText(milestone.briefing);
+  if (milestoneBriefing) lines.push(`What is happening: ${milestoneBriefing}`);
+  const established = [microtask?.narration, microtask?.description]
+    .map(trimmedPBLText)
     .filter(Boolean)
     .join(' ');
   if (established) {
@@ -221,9 +229,10 @@ export function buildNarratorSystemPrompt(
       `Established facts of this beat (your narration must stay consistent with these): ${established}`,
     );
   }
-  if (microtask?.completionCriteria?.trim()) {
+  const completionCriteria = trimmedPBLText(microtask?.completionCriteria);
+  if (completionCriteria) {
     lines.push(
-      `This beat is resolved once the following is true — let the world keep moving naturally, but NEVER announce it, evaluate the learner, or coach/hint them toward it: ${microtask.completionCriteria.trim()}`,
+      `This beat is resolved once the following is true — let the world keep moving naturally, but NEVER announce it, evaluate the learner, or coach/hint them toward it: ${completionCriteria}`,
     );
   }
   const castNames = (scenario.characters ?? []).map((c) => c.name).join('、');
@@ -236,6 +245,27 @@ export function buildNarratorSystemPrompt(
 }
 
 /** Result of one director-narrator pass. */
+const NONE_SENTINEL_WRAPPERS = /^[`*_"'“”‘’«»]+|[`*_"'“”‘’«»]+$/g;
+const NONE_SENTINEL_TRAILING_PUNCTUATION = /[.。!！\s]+$/;
+
+/** The director-narrator asks for a literal `NONE` when nothing visible
+ *  happened, but models routinely wrap it in light Markdown or quotes
+ *  (`` `NONE` ``, `**NONE**`, `"NONE"`), sometimes with punctuation outside
+ *  the wrapper (`"NONE".`). Peel wrappers and trailing punctuation until
+ *  nothing changes, and accept the sentinel solely when nothing else remains,
+ *  so narration that merely mentions NONE keeps its bubble. */
+export function isNoneSentinel(text: string): boolean {
+  let stripped = text.trim();
+  for (let prev = ''; prev !== stripped; ) {
+    prev = stripped;
+    stripped = stripped
+      .replace(NONE_SENTINEL_WRAPPERS, '')
+      .replace(NONE_SENTINEL_TRAILING_PUNCTUATION, '')
+      .trim();
+  }
+  return /^none$/i.test(stripped);
+}
+
 /** Run the director-narrator pass: a short, non-streamed system-voice
  *  narration that sets / develops the scene. In the ACT model the director has
  *  NO progression role — a roleplay act is one continuous scene and only the
@@ -305,7 +335,7 @@ async function runDirectorNarratorPass(args: {
     const text = (result.text ?? '').trim();
     if (!text) return [];
     // Sentinel: model says nothing happened → no narration this turn.
-    if (/^none[.。!！\s]*$/i.test(text)) return [];
+    if (isNoneSentinel(text)) return [];
     // The narrator may emit several distinct beats (blank-line separated)
     // → render one neutral 'system' bubble each.
     return text
@@ -359,7 +389,7 @@ function buildActContext(milestone: PBLMilestone, current: PBLMicrotask): PBLMic
   if (milestone.scenarioStage !== 'roleplay') return current;
   const beats = milestone.microtasks;
   if (beats.length <= 1) return current;
-  const objectives = beats.map((b) => b.characterObjective?.trim()).filter((s): s is string => !!s);
+  const objectives = beats.map((b) => trimmedPBLText(b.characterObjective)).filter(Boolean);
   return {
     ...current,
     // Opening scene = first beat's authored facts only (avoid front-loading
@@ -448,13 +478,14 @@ export async function* runSimulatorTurn(
     // 2) An authored opening line is delivered verbatim on the FIRST scene
     //    entry (reproducible packaged scene); on a later-stage advance, or when
     //    none is authored, the LLM generates a fresh in-character line below.
-    if (character.openingLine?.trim() && firstEntry) {
+    const openingLine = trimmedPBLText(character.openingLine);
+    if (openingLine && firstEntry) {
       const opening: PBLChatMessage = {
         id: genMessageId(),
         agentId: PBL_SIMULATOR_AGENT_ID,
         roleType: 'simulator',
         characterId: character.id,
-        content: character.openingLine.trim(),
+        content: openingLine,
         ts: new Date().toISOString(),
         microtaskId: microtask.id,
       };
@@ -514,8 +545,8 @@ export async function* runSimulatorTurn(
         : [{ role: 'user' as const, content: userMessage.trim() || '…' }];
 
   // One streaming attempt of the character line. Yields token deltas as they
-  // arrive and returns the accumulated text (trimmed). Throws on stream error
-  // so the caller can decide retry vs surface.
+  // arrive and returns the accumulated text (trimmed). A rejected stream
+  // reaches the caller's error handler. Error parts can leave an empty attempt.
   async function* streamCharacterLine(): AsyncGenerator<PBLSSEEvent, string, void> {
     let acc = '';
     // The incoming per-request / stage-route config is what applies, handed to
@@ -534,17 +565,10 @@ export async function* runSimulatorTurn(
       'pbl-v2-simulator',
       thinkingConfig,
     );
-    for await (const part of stream.fullStream) {
-      if (part.type === 'text-delta') {
-        const delta =
-          (part as unknown as { text?: string; textDelta?: string }).text ??
-          (part as unknown as { textDelta?: string }).textDelta ??
-          '';
-        if (delta) {
-          acc += delta;
-          yield { type: 'token', delta };
-        }
-      }
+    for await (const part of streamPBLParts(stream.fullStream)) {
+      if (part.type !== 'token') continue;
+      acc += part.delta;
+      yield part;
     }
     return acc.trim();
   }
@@ -563,11 +587,7 @@ export async function* runSimulatorTurn(
     }
   } catch (err) {
     log.warn(`Simulator stream failed: ${err instanceof Error ? err.message : String(err)}`);
-    yield {
-      type: 'error',
-      code: 'STREAM_ERROR',
-      message: err instanceof Error ? err.message : String(err),
-    };
+    yield modelFailureEvent(err, 'STREAM_ERROR');
     yield { type: 'done' };
     return;
   }
@@ -591,7 +611,8 @@ export async function* runSimulatorTurn(
     yield {
       type: 'error',
       code: 'EMPTY_LLM_OUTPUT',
-      message: '角色这一轮没有说话，请再试一次。',
+      // Locale-neutral on purpose: the client maps this code to an i18n string.
+      message: 'The character did not speak this turn. Please try again.',
     };
     yield { type: 'done' };
     return;

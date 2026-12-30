@@ -1,61 +1,30 @@
 import { parseWithMinerUCloud } from '@/lib/pdf/mineru-cloud';
 import { parsePDF, parseWithMinerUDocument } from '@/lib/pdf/pdf-providers';
 import { PDF_PROVIDERS } from '@/lib/pdf/constants';
-import type { PDFProviderConfig, PDFProviderId } from '@/lib/pdf/types';
-import {
-  ALIDOCMIND_MIMES,
-  DOCUMENT_MIME_TYPES,
-  MINERU_CLOUD_MIMES,
-  MINERU_SELFHOST_MIMES,
-} from '../mime';
+import type { PDFProviderId } from '@/lib/pdf/types';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
+import { DOCUMENT_MIME_TYPES } from '../mime';
 import { parsedPdfToDocumentArtifact } from '../pdf-compat';
-import type {
-  DocumentExtractorCapabilities,
-  DocumentExtractorInput,
-  DocumentExtractorProvider,
-} from '../types';
+import type { DocumentExtractorInput, DocumentExtractorProvider } from '../types';
+import { getDocumentExtractorManifestEntry, type DocumentExtractorManifestEntry } from './manifest';
 
-const PDF_MIME_TYPES = [DOCUMENT_MIME_TYPES.pdf];
-
-function capabilitiesFromPdfProvider(
-  provider: PDFProviderConfig,
-  providerId: PDFProviderId,
-): DocumentExtractorCapabilities {
-  const features = new Set(provider.features);
-  const isCloudAsync = providerId === 'mineru-cloud' || providerId === 'alidocmind';
-  const hasOcr =
-    providerId === 'mineru' || providerId === 'mineru-cloud' || providerId === 'alidocmind';
-  return {
-    text: features.has('text'),
-    images: features.has('images'),
-    tables: features.has('tables'),
-    formulas: features.has('formulas'),
-    layout: features.has('layout-analysis'),
-    ocr: hasOcr,
-    async: isCloudAsync,
-  };
-}
-
-function supportedMimeTypesForProvider(id: PDFProviderId): readonly string[] {
-  switch (id) {
-    case 'mineru':
-      return MINERU_SELFHOST_MIMES;
-    case 'mineru-cloud':
-      return MINERU_CLOUD_MIMES;
-    case 'alidocmind':
-      return ALIDOCMIND_MIMES;
-    default:
-      return PDF_MIME_TYPES;
+/** The manifest entry backing a PDF provider, or a loud failure at module init. */
+function pdfManifestEntry(id: PDFProviderId): DocumentExtractorManifestEntry {
+  const entry = getDocumentExtractorManifestEntry(id);
+  if (!entry) {
+    throw new Error(`No document extractor manifest entry for PDF provider "${id}"`);
   }
+  return entry;
 }
 
 function createPdfBackedDocumentExtractor(id: PDFProviderId): DocumentExtractorProvider {
-  const pdfProvider = PDF_PROVIDERS[id];
   return {
-    id,
-    displayName: pdfProvider.name,
-    supportedMimeTypes: [...supportedMimeTypesForProvider(id)],
-    capabilities: capabilitiesFromPdfProvider(pdfProvider, id),
+    // Metadata comes from the browser-safe manifest — single source of truth
+    // for the extractor identity (RFC #1153 part 1); the implementation is
+    // attached here. `pdfManifestEntry` throws at module init if a
+    // PDF_PROVIDERS entry ever lacks a manifest entry, and the registry sync
+    // test pins the reverse direction (no orphan manifest entries).
+    ...pdfManifestEntry(id),
     async extract(input: DocumentExtractorInput) {
       const config = {
         providerId: id,
@@ -64,30 +33,45 @@ function createPdfBackedDocumentExtractor(id: PDFProviderId): DocumentExtractorP
         accessKeyId: input.config.accessKeyId,
         accessKeySecret: input.config.accessKeySecret,
         allowEnvFallback: input.config.allowEnvFallback,
+        textOnly: input.config.textOnly,
+        derivedImages: input.config.derivedImages,
+        managed: input.config.managed,
+        signal: input.config.signal,
+        onWaiting: input.config.onWaiting,
       };
-      let parsed;
-      if (id === 'alidocmind') {
-        // AliDocMind handles pdf/docx/pptx/xlsx/images through one flow.
-        parsed = await parsePDF(config, input.buffer, {
-          fileName: input.fileName,
-          mimeType: input.mimeType,
-        });
-      } else if (id === 'mineru-cloud') {
-        parsed = await parseWithMinerUCloud(config, input.buffer, input.fileName);
-      } else if (id === 'mineru') {
-        // Self-host MinerU routes every type (incl. pdf) through /file_parse.
-        parsed = await parseWithMinerUDocument(config, input.buffer, {
-          fileName: input.fileName || 'document.pdf',
-          mimeType: input.mimeType,
-        });
-      } else if (input.mimeType === DOCUMENT_MIME_TYPES.pdf) {
-        parsed = await parsePDF(config, input.buffer);
-      } else {
-        parsed = await parseWithMinerUDocument(config, input.buffer, {
-          fileName: input.fileName || 'document',
-          mimeType: input.mimeType,
-        });
-      }
+      const parse = async () => {
+        if (id === 'alidocmind' || id === 'deepseek-ocr' || id === 'olive-document') {
+          // These handle every type they accept (PDF, Office documents, images)
+          // through one flow.
+          return parsePDF(config, input.buffer, {
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+          });
+        } else if (id === 'mineru-cloud') {
+          return parseWithMinerUCloud(config, input.buffer, input.fileName);
+        } else if (id === 'mineru') {
+          // Self-host MinerU routes every type (incl. pdf) through /file_parse.
+          return parseWithMinerUDocument(config, input.buffer, {
+            fileName: input.fileName || 'document.pdf',
+            mimeType: input.mimeType,
+          });
+        } else if (id === 'minicpm-ocr') {
+          // PDFs and images share one document-parse job on this provider.
+          return parsePDF(config, input.buffer, {
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+          });
+        } else if (input.mimeType === DOCUMENT_MIME_TYPES.pdf) {
+          return parsePDF(config, input.buffer);
+        } else {
+          return parseWithMinerUDocument(config, input.buffer, {
+            fileName: input.fileName || 'document',
+            mimeType: input.mimeType,
+          });
+        }
+      };
+      // One service call, whichever function a provider is parsed with.
+      const parsed = await runServiceCall({ kind: 'document', purpose: 'document-parsing' }, parse);
 
       return parsedPdfToDocumentArtifact(parsed, input);
     },

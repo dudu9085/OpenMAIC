@@ -1,17 +1,43 @@
 'use client';
 
 import { motion, useMotionValue, useReducedMotion } from 'motion/react';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import type { SceneEditorSurface, SurfaceState } from '@/lib/edit/scene-editor-surface';
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import type {
+  InsertPaletteItem,
+  SceneEditorSurface,
+  SurfaceState,
+} from '@/lib/edit/scene-editor-surface';
 import { sceneEditorRegistry } from '@/lib/edit/scene-editor-registry';
 import { NOOP_SURFACE } from '@/lib/edit/noop-surface';
 import type { Scene } from '@/lib/types/stage';
 import { CHROME_DURATION, CHROME_EASE, CHROME_STAGGER } from '@/lib/edit/transitions';
 import { StageGrid } from '@/components/edit/StageGrid';
+import { ContainBox } from '@/components/edit/ContainBox';
+import type { SceneType } from '@/lib/types/stage';
 import { CommandBar } from './CommandBar';
-import { FloatingInsertToolbar } from './FloatingInsertToolbar';
+import { FloatingInsertToolbar, InsertToolbarSlot } from './FloatingInsertToolbar';
 import { FloatingToolbar } from './FloatingToolbar';
+import { HeaderHistoryControls } from './HeaderHistoryControls';
 import { HintRail } from './HintRail';
+import { cn } from '@/lib/utils';
+import { CanvasPager, type CanvasPagerProps } from './CanvasPager';
+
+/** 16:9 classroom surfaces. Quiz is a form and stays full-bleed. */
+/**
+ * Whether a scene's card is the contain-fit 16:9 box. Playback's rule, so a page
+ * does not move when the mode changes: an interactive scene fills the frame there
+ * and here, and everything else is the classroom's box.
+ */
+function usesClassroomAspect(type: SceneType): boolean {
+  return type !== 'interactive';
+}
+
+/** The card, as playback draws it (`CanvasArea`): switching modes must not change it. */
+const STAGE_CARD_CLASS =
+  'overflow-hidden rounded-lg bg-white shadow-2xl shadow-gray-200/50 ring-1 ring-gray-950/5 dark:bg-gray-800 dark:shadow-gray-800/50 dark:ring-white/5';
+const INTERACTIVE_CARD_CLASS =
+  'overflow-hidden rounded-lg bg-white shadow-2xl shadow-blue-200/50 ring-1 ring-blue-900/5 dark:bg-gray-800 dark:shadow-blue-900/50 dark:ring-blue-500/10';
 
 interface EditShellProps {
   readonly scene: Scene;
@@ -29,11 +55,20 @@ interface EditShellProps {
    */
   readonly commandTrailing?: ReactNode;
   /**
-   * Optional right-side panel slot. Used by the MAIC Agent PoC to mount the
-   * AI sidebar. Like `leftRail`, it is a pure chrome handoff — surface code
-   * never imports it. Collapses to zero width when absent.
+   * Page pager for the canvas (‹ n/m › scene flipper), in its FLOATING form.
+   * Passed down uninterpreted — the chrome stays pure; `EditChromeRoot` computes
+   * the state from `lib/edit/scene-pager.ts` + the stage store, and normally
+   * hands it to the edit dock's global edit bar instead. This slot is what remains
+   * for scene types that get no dock.
    */
-  readonly rightRail?: ReactNode;
+  readonly pager?: CanvasPagerProps;
+  /** Omit the whole top command bar inside the workbench panel. */
+  readonly hideCommandBar?: boolean;
+  /**
+   * Where undo/redo go when the host hides the command bar and has a header of
+   * its own. Nothing renders while this is null.
+   */
+  readonly historySlot?: HTMLElement | null;
   /** Optional bottom bar (under the canvas) — used for the actions timeline. */
   readonly bottomRail?: ReactNode;
 }
@@ -55,7 +90,7 @@ const LEFT_RAIL_DELAY = CHROME_STAGGER * 2;
  *   ├──────────┬───────────────────────────────────┤
  *   │ leftRail │ Canvas / unsupported-scene        │
  *   │ (opt)    │ FloatingToolbar (when selected)   │
- *   │          │ HintRail (AI, reserved)            │
+ *   │          │ HintRail (surface hints)           │
  *   └──────────┴───────────────────────────────────┘
  *
  * Mount choreography: CommandBar drops in from top, leftRail slides in
@@ -75,8 +110,10 @@ export function EditShell({
   scene,
   leftRail,
   commandTrailing,
-  rightRail,
   bottomRail,
+  pager,
+  hideCommandBar,
+  historySlot,
 }: EditShellProps) {
   const surface = sceneEditorRegistry.resolve(scene.type) ?? NOOP_SURFACE;
   // Surface state is published from a child runner (keyed by sceneType so it
@@ -85,10 +122,28 @@ export function EditShell({
   // around it stays mounted and consumes state via these props.
   const [state, setState] = useState<SurfaceState | null>(null);
   // The insert palette disappears on surfaces that do not expose insert
-  // items (Quiz, GenUI, etc.). Keep its offset in the persistent shell so a
-  // temporary unmount does not discard the author's chosen position.
+  // items (Quiz, GenUI, etc.). Keep its offset AND its fold in the persistent
+  // shell so a temporary unmount does not discard either of the author's
+  // choices about where the strip sits and whether it is open.
   const insertToolbarX = useMotionValue(0);
   const insertToolbarY = useMotionValue(0);
+  const [insertToolbarCollapsed, setInsertToolbarCollapsed] = useState(false);
+  const toggleInsertToolbarCollapsed = useCallback(
+    () => setInsertToolbarCollapsed((current) => !current),
+    [],
+  );
+  const renderInsertToolbar = useCallback(
+    (items: readonly InsertPaletteItem[]) => (
+      <FloatingInsertToolbar
+        items={items}
+        x={insertToolbarX}
+        y={insertToolbarY}
+        collapsed={insertToolbarCollapsed}
+        onToggleCollapsed={toggleInsertToolbarCollapsed}
+      />
+    ),
+    [insertToolbarX, insertToolbarY, insertToolbarCollapsed, toggleInsertToolbarCollapsed],
+  );
   const SurfaceComponent = surface.SurfaceComponent;
 
   return (
@@ -102,19 +157,21 @@ export function EditShell({
           rules-of-hooks happy across the slide ↔ read-only surface swap
           while the rest of the chrome stays mounted. */}
       <SurfaceStateRunner key={scene.type} surface={surface} onChange={setState} />
+      {historySlot ? createPortal(<HeaderHistoryControls />, historySlot) : null}
       <Frame
         title={scene.title}
+        sceneType={scene.type}
         leftRail={leftRail}
-        history={state?.history}
         commands={state?.commands}
         trailing={commandTrailing}
-        rightRail={rightRail}
         bottomRail={bottomRail}
+        pager={pager}
+        hideCommandBar={hideCommandBar}
       >
-        <SurfaceComponent />
-        {state?.insertItems && state.insertItems.length > 0 && (
-          <FloatingInsertToolbar items={state.insertItems} x={insertToolbarX} y={insertToolbarY} />
-        )}
+        <InsertToolbarSlot.Provider value={renderInsertToolbar}>
+          <SurfaceComponent />
+        </InsertToolbarSlot.Provider>
+        {state && state.insertItems.length > 0 && renderInsertToolbar(state.insertItems)}
         {state?.hasSelection && <FloatingToolbar actions={state.floatingActions} />}
         <HintRail hints={state?.hints} reserveSpace={scene.type === 'quiz'} />
       </Frame>
@@ -168,18 +225,15 @@ function SurfaceStateRunner({
  *
  * - `content` is reference-equal as long as the in-memory slide buffer
  *   hasn't been committed — the canonical "real change" signal.
- * - History flags compared individually (functions like undo/redo are
- *   stable references via `useSlideEditSession.getState()`).
  * - InsertPaletteItem / EditorCommand / FloatingAction arrays: length +
  *   per-item `id` + per-item flags that drive visual state.
  * - EditorHint compared by length + per-item severity/message.
  *
  * **Callback identity (`onInvoke`, `popoverContent`) is intentionally
  * NOT compared.** Per-render closure rebinding is normal and would
- * trip equality every render. Today this is safe because slide is the
- * only registered surface and its `floatingActions` is `[]` — the only
- * `onInvoke` set the chrome reads is on `InsertPaletteItem`, which is
- * a stable module-level closure from `buildInsertItems`. A future
+ * trip equality every render. Today this is safe because the registered
+ * surfaces return no callbacks the chrome reads: the slide surface's
+ * `insertItems` and `floatingActions` are both `[]`. A future
  * surface that returns non-empty `floatingActions` with closures
  * capturing per-render state must fold its own change signal (a
  * content ref / version counter) into the comparison, otherwise the
@@ -189,8 +243,6 @@ function surfaceStateEqual(a: SurfaceState, b: SurfaceState | null): boolean {
   if (!b) return false;
   if (a.content !== b.content) return false;
   if (a.hasSelection !== b.hasSelection) return false;
-  if ((a.history?.canUndo ?? null) !== (b.history?.canUndo ?? null)) return false;
-  if ((a.history?.canRedo ?? null) !== (b.history?.canRedo ?? null)) return false;
   if (a.insertItems.length !== b.insertItems.length) return false;
   for (let i = 0; i < a.insertItems.length; i++) {
     if (a.insertItems[i].id !== b.insertItems[i].id) return false;
@@ -227,23 +279,25 @@ function surfaceStateEqual(a: SurfaceState, b: SurfaceState | null): boolean {
 
 interface FrameProps {
   readonly title: string;
+  readonly sceneType: SceneType;
   readonly leftRail?: ReactNode;
-  readonly history?: React.ComponentProps<typeof CommandBar>['history'];
   readonly commands?: React.ComponentProps<typeof CommandBar>['commands'];
   readonly trailing?: ReactNode;
-  readonly rightRail?: ReactNode;
   readonly bottomRail?: ReactNode;
+  readonly pager?: CanvasPagerProps;
+  readonly hideCommandBar?: boolean;
   readonly children: ReactNode;
 }
 
 function Frame({
   title,
+  sceneType,
   leftRail,
-  history,
   commands,
   trailing,
-  rightRail,
   bottomRail,
+  pager,
+  hideCommandBar,
   children,
 }: FrameProps) {
   const prefersReducedMotion = useReducedMotion();
@@ -268,15 +322,23 @@ function Frame({
 
   return (
     <StageGrid
-      className="bg-gradient-to-b from-zinc-100 to-zinc-200 dark:from-zinc-950 dark:to-zinc-900"
+      // `pr-px`: playback's collapsed chat column keeps its 1px border there.
+      className="bg-gray-50 pr-px dark:bg-gray-900"
       topSlot={
-        <motion.div
-          initial={cmdInitial}
-          animate={cmdAnimate}
-          transition={{ ...stepTransition, delay: prefersReducedMotion ? 0 : COMMANDBAR_DELAY }}
-        >
-          <CommandBar title={title} history={history} commands={commands} trailing={trailing} />
-        </motion.div>
+        hideCommandBar ? null : (
+          // `data-maic-edit-chrome`: the workbench's hand-edit signal scope
+          // (structure ops live here — undo/redo, insert — while the nav rail
+          // is deliberately out of it: switching pages is navigation, not an
+          // edit). See lib/workbench/use-workbench-pro-edit.ts.
+          <motion.div
+            data-maic-edit-chrome="true"
+            initial={cmdInitial}
+            animate={cmdAnimate}
+            transition={{ ...stepTransition, delay: prefersReducedMotion ? 0 : COMMANDBAR_DELAY }}
+          >
+            <CommandBar title={title} commands={commands} trailing={trailing} />
+          </motion.div>
+        )
       }
       leftSlot={
         leftRail ? (
@@ -291,19 +353,59 @@ function Frame({
         ) : null
       }
       centerSlot={
-        // Padded studio frame around the actual scene renderer. Lifted
-        // up from SlideCanvas so the slide and the non-slide read-only
-        // renderers share the exact same canvas bounding rect (no
-        // layout jump when switching scene type). Children render
-        // inside an inner ring/shadow card that the playback
-        // CanvasArea visually mirrors.
-        <div className="relative h-full w-full p-3 sm:p-4">
-          <div className="relative h-full w-full overflow-hidden rounded-xl bg-white ring-1 ring-zinc-200/80 dark:bg-zinc-900 dark:ring-zinc-800/80 shadow-[0_10px_40px_-12px_rgba(15,23,42,0.18)] dark:shadow-[0_10px_40px_-12px_rgba(0,0,0,0.6)]">
-            {children}
+        // Padded studio frame, with playback's padding and ground, so a page
+        // keeps its place when the mode changes. Classroom scenes contain-fit
+        // the card at exactly 16:9, everywhere — a wide workbench panel gets side
+        // gutters, never a cropped slide. `fill-width` was tried here
+        // (card as wide as the frame) but it sized the card taller than
+        // the frame once the pane got wider than 16:9 of its height, and
+        // `overflow-hidden` cut the slide's bottom off.
+        //
+        // The pager anchors to the FRAME's bottom edge, not the card: the
+        // card keeps its contain-centred fit (untouched), and the pager
+        // floats in the frame's bottom padding. A card-anchored pager rides
+        // the slide's lower edge and covers canvas content (e.g. a slide's
+        // bottom banner) wherever containment puts the card; a frame-anchored
+        // one drops into the letterbox gap below the card in a tall pane and
+        // never overlaps the slide.
+        // The ground is playback's stack, an opaque layer in its own group, not just
+        // the same two colours: the translucent one rounds differently over the page.
+        <div className="isolate h-full w-full bg-gray-50 dark:bg-gray-900">
+          <div
+            data-maic-studio-frame="true"
+            className={cn(
+              'relative h-full min-h-0 w-full overflow-hidden p-2',
+              sceneType === 'interactive'
+                ? 'bg-blue-50/30 dark:bg-blue-900/10'
+                : 'bg-gray-50/30 dark:bg-gray-900/30',
+            )}
+          >
+            {/* `data-maic-edit-canvas`: the workbench's hand-edit signal scope
+              (typing / pointer gestures on the page itself). See
+              lib/workbench/use-workbench-pro-edit.ts. */}
+            {usesClassroomAspect(sceneType) ? (
+              <ContainBox fit="contain" className={STAGE_CARD_CLASS}>
+                <div
+                  data-maic-edit-canvas="true"
+                  data-maic-stage-card="true"
+                  className="relative h-full w-full"
+                >
+                  {children}
+                </div>
+              </ContainBox>
+            ) : (
+              <div
+                data-maic-edit-canvas="true"
+                data-maic-stage-card="true"
+                className={cn('relative h-full w-full', INTERACTIVE_CARD_CLASS)}
+              >
+                {children}
+              </div>
+            )}
+            {pager ? <CanvasPager {...pager} /> : null}
           </div>
         </div>
       }
-      rightSlot={rightRail ? <div className="h-full shrink-0">{rightRail}</div> : null}
       bottomSlot={bottomRail ?? null}
     />
   );

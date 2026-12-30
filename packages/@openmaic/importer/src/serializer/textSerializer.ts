@@ -5,131 +5,16 @@
  */
 
 import katex from 'katex';
+import { safeKatexOptions } from '@openmaic/dsl';
 import type { RenderContext } from './RenderContext';
 import type { TextBody, TextParagraph, TextRun } from '../model/nodes/ShapeNode';
 import type { PlaceholderInfo } from '../model/nodes/BaseNode';
 import { SafeXmlNode } from '../parser/XmlParser';
 import { resolveColor, resolveColorToCss } from './StyleResolver';
-import { ommlToLatex } from './mathSerializer';
+import { ommlToLatexJs } from '../utils/ommlToLatex';
 import { emuToPx, pctToDecimal, angleToDeg } from '../parser/units';
-import { isAllowedExternalUrl } from '../utils/urlSafety';
-
-// ---------------------------------------------------------------------------
-// Wingdings / Symbol Font → Unicode Mapping
-// ---------------------------------------------------------------------------
-
-const SYMBOL_FONTS = new Set(['wingdings', 'wingdings 2', 'wingdings 3', 'symbol', 'webdings']);
-
-function isSymbolFont(fontName: string | undefined): boolean {
-  return !!fontName && SYMBOL_FONTS.has(fontName.toLowerCase());
-}
-
-const WINGDINGS: Record<number, string> = {
-  0x66: '●',
-  0x67: '●',
-  0x6c: '●',
-  0x6d: '○',
-  0x6e: '■',
-  0x6f: '□',
-  0x71: '✕',
-  0x72: '✓',
-  0x73: '☐',
-  0x74: '⬥',
-  0x75: '◆',
-  0x76: '❖',
-  0x77: '⬜',
-  0x9c: '●',
-  0x9d: '○',
-  0x9e: '■',
-  0x9f: '□',
-  0xa1: '✡',
-  0xa7: '✺',
-  0xab: '⇨',
-  0xfc: '●',
-  0xa8: '✶',
-  0xaa: '⇦',
-  0xac: '⇧',
-  0xad: '⇩',
-  // Arrows
-  0xe0: '→',
-  0xe1: '←',
-  0xe2: '↑',
-  0xe3: '↓',
-  0xe4: '↔',
-  0xe5: '↕',
-  0xe6: '⇒',
-  0xe7: '⇐',
-  0xe8: '⇑',
-  0xe9: '⇓',
-  0xea: '⇔',
-  0xeb: '⇕',
-  0xef: '➔',
-  // Miscellaneous
-  0xd5: '✉',
-  0xd6: '☛',
-  0xd7: '☞',
-  0xd8: '✌',
-  0xfb: '⚫',
-};
-
-const WINGDINGS2: Record<number, string> = {
-  0x9e: '◉',
-  0x9f: '⊙',
-  0x62: '①',
-  0x63: '②',
-  0x64: '③',
-  0x65: '④',
-  0x66: '⑤',
-  0x67: '⑥',
-  0x68: '⑦',
-  0x69: '⑧',
-  0x6a: '⑨',
-  0x6b: '⑩',
-  0x98: '⬥',
-  0x99: '◇',
-  0xa3: '✦',
-  0xf0: '●',
-  0xf1: '○',
-  0xf2: '◉',
-  0xf3: '◎',
-};
-
-const WINGDINGS3: Record<number, string> = {
-  0x7d: '▶',
-  0x7e: '◀',
-  0x7b: '▲',
-  0x7c: '▼',
-  0x75: '►',
-  0x76: '◄',
-  0x77: '▸',
-  0x78: '◂',
-};
-
-const SYMBOL: Record<number, string> = {
-  0xb7: '•',
-  0xd8: '≠',
-  0xb3: '≥',
-  0xa3: '≤',
-  0xae: '®',
-  0xa9: '©',
-  0xc6: '…',
-};
-
-function symbolFontCharToUnicode(char: string, fontName: string): string {
-  if (!char || char.length === 0) return char;
-  const font = fontName.toLowerCase();
-  let code = char.codePointAt(0) ?? 0;
-  if (code >= 0xf000 && code <= 0xf0ff) code -= 0xf000;
-
-  let table: Record<number, string> | undefined;
-  if (font === 'wingdings') table = WINGDINGS;
-  else if (font === 'wingdings 2') table = WINGDINGS2;
-  else if (font === 'wingdings 3') table = WINGDINGS3;
-  else if (font === 'symbol') table = SYMBOL;
-
-  if (table && table[code]) return table[code];
-  return '•';
-}
+import { resolveHyperlink } from './hyperlink';
+import { isSymbolFont, mapRunSymbols, symbolFontCharToUnicode } from '../utils/symbolFonts';
 
 // ---------------------------------------------------------------------------
 // Style Inheritance Helpers
@@ -221,6 +106,7 @@ function getPlaceholderLstStyle(phNode: SafeXmlNode): SafeXmlNode | undefined {
  * Later calls override earlier values (higher priority wins).
  */
 interface MergedParagraphStyle {
+  hangingPunctuation?: boolean;
   align?: string;
   marginLeft?: number;
   textIndent?: number;
@@ -247,6 +133,7 @@ interface MergedParagraphStyle {
    *  items / titles positioned to the right of an icon). Without them we fall back to the
    *  OOXML default 96px tab grid, which pushes tabbed text far past its intended column. */
   tabStopsPx?: number[];
+  defaultTabSizePx?: number;
 }
 
 function buildMergedParagraphStyle(
@@ -305,6 +192,15 @@ function buildMergedParagraphStyle(
 
 function mergeParagraphProps(target: MergedParagraphStyle, pPr: SafeXmlNode): void {
   if (!pPr.exists()) return;
+  const hangingPunct = pPr.attr('hangingPunct');
+  if (hangingPunct !== undefined) {
+    target.hangingPunctuation = hangingPunct === '1' || hangingPunct === 'true';
+  }
+
+  const defaultTabSize = pPr.numAttr('defTabSz');
+  if (defaultTabSize !== undefined && defaultTabSize > 0) {
+    target.defaultTabSizePx = emuToPx(defaultTabSize);
+  }
 
   const algn = pPr.attr('algn');
   if (algn) target.align = algn;
@@ -446,6 +342,7 @@ interface MergedRunStyle {
   color?: string;
   fontFamily?: string;
   hlinkClick?: string;
+  hyperlinkColor?: 'tx' | 'hlink';
   /** Character spacing (tracking) in points — from a:spc @val (hundredths of pt). */
   letterSpacingPt?: number;
   /** Kerning: minimum font size (pt) for kerning; 0 = always kern. */
@@ -454,8 +351,6 @@ interface MergedRunStyle {
   cap?: string;
   /** Baseline shift in percentage (positive = superscript, negative = subscript). */
   baseline?: number;
-  /** CSS gradient string for text fill (from rPr > gradFill). */
-  textGradientCss?: string;
   /** When true, text fill is transparent (a:noFill on rPr). */
   textNoFill?: boolean;
   /** Text outline width in px (from a:ln on rPr). */
@@ -518,11 +413,11 @@ function mergeRunProps(target: MergedRunStyle, rPr: SafeXmlNode, ctx: RenderCont
   if (strike === 'noStrike') target.strikethrough = false;
 
   // Color from solidFill / gradFill / noFill child.
-  // 这三种是 OOXML 里互斥的 fill 类型——后处理的 rPr 层级一旦显式声明
-  // 其中之一，必须把其它两种从上层继承下来的状态清掉。否则会出现
-  // master 给了 noFill、slide 给了 solidFill 这种"既要白色又要透明"的
-  // CSS 输出 `color:#FFF;color:transparent;`，浏览器取后者，文字直接看不见
-  // （slide #3 的"01"-"05" 编号即此类）。
+  // These three fills exclude each other in OOXML. Once a later rPr level
+  // declares one of them, the state inherited for the other two has to be
+  // cleared. Otherwise a noFill on the master and a solidFill on the slide give
+  // `color:#FFF;color:transparent;`: the browser takes the latter and the text
+  // is invisible.
   const solidFill = rPr.child('solidFill');
   if (solidFill.exists()) {
     const { color, alpha } = resolveColor(solidFill, ctx);
@@ -533,15 +428,13 @@ function mergeRunProps(target: MergedRunStyle, rPr: SafeXmlNode, ctx: RenderCont
     } else {
       target.color = hex;
     }
-    target.textGradientCss = undefined;
     target.textNoFill = undefined;
   }
   const gradFill = rPr.child('gradFill');
   if (gradFill.exists()) {
-    const css = resolveGradientForText(gradFill, ctx);
-    if (css) {
-      target.textGradientCss = css;
-      target.color = undefined;
+    const color = resolveGradientTextColor(gradFill, ctx);
+    if (color) {
+      target.color = color;
       target.textNoFill = undefined;
     }
   }
@@ -576,14 +469,32 @@ function mergeRunProps(target: MergedRunStyle, rPr: SafeXmlNode, ctx: RenderCont
   // Hyperlink
   const hlinkClick = rPr.child('hlinkClick');
   if (hlinkClick.exists()) {
-    // The actual URL is in the slide rels, referenced by r:id
-    const rId = hlinkClick.attr('id') ?? hlinkClick.attr('r:id');
-    if (rId) {
-      const rel = ctx.slide.rels.get(rId);
-      if (rel && rel.targetMode === 'External' && isAllowedExternalUrl(rel.target)) {
-        target.hlinkClick = rel.target;
-      }
+    // Office's hyperlink color override belongs to the hyperlink, not rPr fill.
+    target.hyperlinkColor = 'hlink';
+    for (const ext of hlinkClick.child('extLst').children('ext')) {
+      const color = ext.child('hlinkClr');
+      if (
+        color.rawElement?.namespaceURI !==
+        'http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor'
+      )
+        continue;
+      const value = color.attr('val');
+      if (value === 'tx' || value === 'hlink') target.hyperlinkColor = value;
     }
+    // The actual URL is in the slide rels, referenced by r:id
+    // Relationship prefixes are arbitrary (e.g. ns1:id); resolve by namespace.
+    const rId =
+      hlinkClick.rawElement?.getAttributeNS(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+        'id',
+      ) ||
+      hlinkClick.attr('id') ||
+      hlinkClick.attr('r:id');
+    const href = resolveHyperlink(
+      { action: hlinkClick.attr('action') ?? undefined, rId: rId ?? undefined },
+      ctx,
+    );
+    if (href) target.hlinkClick = href;
   }
 
   // Character spacing (compact/tracking): rPr@spc in hundredths of a point
@@ -603,12 +514,11 @@ function mergeRunProps(target: MergedRunStyle, rPr: SafeXmlNode, ctx: RenderCont
   if (baseline !== undefined) target.baseline = baseline;
 
   // Text noFill: a:noFill on rPr makes text interior transparent.
-  // 与 solidFill/gradFill 互斥——显式 noFill 必须把上层继承下来的颜色清掉，
-  // 否则会输出 `color:#xxx;color:transparent;` 这种"既继承又透明"的样式。
+  // It excludes solidFill/gradFill: an explicit noFill has to clear the color
+  // inherited from above, or the output is `color:#xxx;color:transparent;`.
   if (rPr.child('noFill').exists()) {
     target.textNoFill = true;
     target.color = undefined;
-    target.textGradientCss = undefined;
   }
 
   // Text outline: a:ln on rPr defines text stroke/outline
@@ -716,6 +626,38 @@ function resolveGradientForText(gradFill: SafeXmlNode, ctx: RenderContext): stri
   return `linear-gradient(180deg, ${stopsStr})`;
 }
 
+/**
+ * The solid color standing in for a gradient text fill: the average along the
+ * gradient, at the opacity of its most opaque stop. Hosts keep only the text
+ * color, so `background-clip: text` would leave transparent text behind.
+ */
+function resolveGradientTextColor(gradFill: SafeXmlNode, ctx: RenderContext): string | undefined {
+  const stops = gradFill
+    .child('gsLst')
+    .children('gs')
+    .map((gs) => {
+      const { color, alpha } = resolveColor(gs, ctx);
+      const { r, g, b } = hexToRgbInternal(color);
+      return { position: pctToDecimal(gs.numAttr('pos') ?? 0), rgb: [r, g, b], alpha };
+    })
+    .sort((a, b) => a.position - b.position);
+  if (stops.length === 0) return undefined;
+
+  const sum = [0, 0, 0];
+  let total = 0;
+  stops.forEach((stop, i) => {
+    // The end stops also cover the part before and after them.
+    const from = i === 0 ? 0 : (stops[i - 1].position + stop.position) / 2;
+    const to = i === stops.length - 1 ? 1 : (stop.position + stops[i + 1].position) / 2;
+    const weight = (to - from) * stop.alpha;
+    total += weight;
+    stop.rgb.forEach((channel, c) => (sum[c] += channel * weight));
+  });
+  const rgb = total > 0 ? sum.map((channel) => Math.round(channel / total)) : stops[0].rgb;
+  const hex = rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('');
+  return colorToCssLocal(hex, Math.max(...stops.map((stop) => stop.alpha)));
+}
+
 // ---------------------------------------------------------------------------
 // Bullet Generation
 // ---------------------------------------------------------------------------
@@ -786,21 +728,15 @@ function formatRunTextForHtml(raw: string): string {
   if (raw.includes('\t')) {
     return escapeHtml(raw);
   }
-  // PowerPoint \u91cc\u4f5c\u8005\u5e38\u7528 N \u4e2a ASCII \u7a7a\u683c\u505a\u89c6\u89c9\u7f29\u8fdb\u2014\u2014\u5728 \u7b49\u7ebf/CJK \u5b57\u4f53\u91cc
-  // ASCII space \u662f\u56fa\u5b9a\u7684 half-width\uff080.5em\uff09\uff0c\u4f46\u6d4f\u89c8\u5668\u66ff\u6362\u6210 SourceHanSans
-  // \u540e\u7a7a\u683c\u5bbd\u5ea6\u504f\u5bbd\uff0c\u5bfc\u81f4 "\u6388\u8bfe\u56e2\u961f\uff1a" \u4e0b\u9762\u7528\u7a7a\u683c\u5bf9\u9f50\u7684\u51e0\u884c\u88ab\u63a8\u5230\u6bd4\u6e90 PPT
-  // \u6392\u7248\u610f\u56fe\u66f4\u9760\u53f3\u7684\u4f4d\u7f6e\u3002\u628a\u9996\u6bb5 >=2 \u4e2a\u8fde\u7eed\u7a7a\u683c\u6298\u7b97\u6210\u7b49\u5bbd inline-block\uff0c
-  // \u7f29\u8fdb\u5c31\u548c\u5b57\u4f53\u5ea6\u91cf\u89e3\u8026\uff0c\u5339\u914d CJK half-width \u4e60\u60ef\u3002
+  // Preserve the actual space glyphs. Their advance depends on the resolved
+  // font; a fixed em width or a label-based indent changes authored layout.
   let leadingPrefix = '';
   let remainder = raw;
   const leadingMatch = remainder.match(/^( {2,})/);
   if (leadingMatch) {
-    const count = leadingMatch[1].length;
-    remainder = remainder.slice(count);
-    // 0.25em/空格：自托管思源宋体/黑体实测 ASCII space advance ≈0.256em。早期用
-    // 0.5em 是 fonts.css 未 import 时空格落到偏宽系统 fallback 的补偿；字体注册修复
-    // 后 0.5em 反而把「图标+\t+空格+标题」窄框标题多撑约 1em 触发误换行（slide 6）。
-    leadingPrefix = `<span style="display:inline-block;width:${(count * 0.25).toFixed(2)}em"></span>`;
+    remainder = remainder.slice(leadingMatch[1].length);
+    // NBSP preserves leading whitespace through HTML and editor serialization.
+    leadingPrefix = '\u00a0'.repeat(leadingMatch[1].length);
   }
   let t = escapeHtml(remainder);
   if (/ {2}/.test(remainder)) {
@@ -865,15 +801,7 @@ function renderTextWarp(
       }
 
       let runText = run.text ?? '';
-      if (run.properties) {
-        const symNode = run.properties.child('sym');
-        const symTypeface = symNode.exists() ? symNode.attr('typeface') : undefined;
-        if (isSymbolFont(symTypeface)) {
-          runText = Array.from(runText)
-            .map((ch) => symbolFontCharToUnicode(ch, symTypeface!))
-            .join('');
-        }
-      }
+      runText = mapRunSymbols(runText, run.properties);
 
       const style = runStylesToCssString(runStyle, run, options, ctx);
       for (const ch of textRunToGlyphs(runText)) {
@@ -955,20 +883,79 @@ export interface RenderTextBodyOptions {
    * Text frame width in px (shape width). Used to clamp the leading tab-fold
    * indent: a custom tab stop (a:tabLst) is an absolute column that can exceed
    * a narrow box. Without a clamp the folded `margin-left` swallows the whole
-   * frame and CJK text wraps one char per line (slide 14 的三张窄卡片). When the
+   * frame and CJK text wraps one char per line. When the
    * stop overshoots the box we cap the indent so a usable text column remains.
    */
   frameWidthPx?: number;
+  /** Table width for hanging-punctuation eligibility only; never clamps tab indents. */
+  punctuationFrameWidthPx?: number;
   /** Text frame height in output CSS coordinates. Used by preset text-warp layouts. */
   frameHeightPx?: number;
   /** Force paragraph text to stay on one line when PPT will grow/rotate the box instead of wrapping. */
   forceNoWrap?: boolean;
 }
 
-/**
- * Same contract as `TextRenderer.renderTextBody`, but returns an HTML string for `Shape.content` / `Text.content`
- * (types.ts / README) instead of mutating a DOM `container`.
+/** Recover font leading from the saved extent of simple shape-auto-fit labels.
+ * Only use extents compatible with one natural line per paragraph. Wrapped,
+ * mixed-size, bulleted, spaced and rotated bodies keep the normal layout path.
  */
+function autoFitLineHeight(
+  body: TextBody,
+  styles: MergedParagraphStyle[],
+  options?: RenderTextBodyOptions,
+): string | undefined {
+  const bp = body.bodyProperties;
+  if (
+    !bp?.child('spAutoFit').exists() ||
+    !options?.frameHeightPx ||
+    // With many paragraphs, one wrapped line can masquerade as small leading.
+    body.paragraphs.length > 2 ||
+    bp.numAttr('rot') ||
+    (bp.attr('vert') && bp.attr('vert') !== 'horz') ||
+    options.forceNoWrap
+  )
+    return undefined;
+  let fontSize: number | undefined;
+  for (const [index, paragraph] of body.paragraphs.entries()) {
+    const style = styles[index];
+    if (
+      style.lineHeightAbsolute ||
+      (style.lineHeight !== undefined && style.lineHeight !== '1') ||
+      style.spaceBefore ||
+      style.spaceBeforePct ||
+      style.spaceAfter ||
+      style.spaceAfterPct ||
+      style.bulletChar ||
+      style.bulletAutoNum ||
+      !paragraph.runs.length
+    )
+      return undefined;
+    for (const run of paragraph.runs) {
+      const size = run.properties?.numAttr('sz');
+      if (
+        !run.text.trim() ||
+        /[\n\r\t]/.test(run.text) ||
+        run.ommlXml ||
+        run.fldType ||
+        !size ||
+        run.properties?.numAttr('baseline') ||
+        (fontSize !== undefined && size !== fontSize)
+      )
+        return undefined;
+      fontSize = size;
+    }
+  }
+  if (!fontSize) return undefined;
+  const innerHeight =
+    options.frameHeightPx - emuToPx((bp.numAttr('tIns') ?? 45720) + (bp.numAttr('bIns') ?? 45720));
+  const pitch = innerHeight / body.paragraphs.length;
+  const ratio = pitch / (((fontSize / 100) * 4) / 3);
+  // Natural leading is small. A taller extent is not evidence for single-line
+  // paragraphs (it may contain wrapping or unused space); don't stretch to fit.
+  return ratio >= 1.05 && ratio <= 1.3 ? `${pitch.toFixed(4)}px` : undefined;
+}
+
+/** Render the text body as HTML, preserving inherited paragraph and run styles. */
 export function renderTextBody(
   textBody: TextBody | undefined,
   placeholder: PlaceholderInfo | undefined,
@@ -980,15 +967,19 @@ export function renderTextBody(
   const category = getPlaceholderCategory(placeholder);
   let bulletCounter = 0;
   const noWrap = options?.forceNoWrap || textBody.bodyProperties?.attr('wrap') === 'none';
-  // ECMA-376: 默认状态下首段的 spcBef 与末段的 spcAft 都要丢掉，只有 bodyPr@spcFirstLastPara="1"
-  // 时才把它们当真。我们之前对所有段一律渲染成 margin-top，结果首段被多挤了 spcBef pt，
-  // 例如 slide 4 "第一讲 / 初识清华" cell 在 cy=63pt + 17.2pt 上下内边距下只剩 46pt 排两行
-  // 18pt 文字，被 6pt 的首段 spcBef 顶到溢出，最后一行被裁。
+  // ECMA-376: by default the spcBef of the first paragraph and the spcAft of the
+  // last one are dropped; they count only with bodyPr@spcFirstLastPara="1".
+  // Rendering them always as a margin pushes the text of a tight box down until
+  // its last line is cut off.
   const spcFirstLastPara =
     textBody.bodyProperties?.attr('spcFirstLastPara') === '1' ||
     textBody.bodyProperties?.attr('spcFirstLastPara') === 'true';
   const lastParaIdx = textBody.paragraphs.length - 1;
 
+  const paragraphStyles = textBody.paragraphs.map((paragraph) =>
+    buildMergedParagraphStyle(textBody, paragraph, category, placeholder, ctx),
+  );
+  const savedAutoFitLineHeight = autoFitLineHeight(textBody, paragraphStyles, options);
   let html = '';
   const textWarp = getSupportedTextWarp(textBody);
 
@@ -1003,7 +994,7 @@ export function renderTextBody(
       const level = paragraph.level;
 
       // ---- Build merged paragraph style (7-level inheritance) ----
-      const merged = buildMergedParagraphStyle(textBody, paragraph, category, placeholder, ctx);
+      const merged = paragraphStyles[paraIdx - 1];
 
       // ---- Apply paragraph styles (equivalent to paraDiv.style.* in TextRenderer) ----
       const paraCssParts: string[] = [];
@@ -1017,16 +1008,17 @@ export function renderTextBody(
         };
         paraCssParts.push(`text-align: ${alignMap[merged.align] || 'left'}`);
       }
-      // PowerPoint 的 hanging-indent 默认：`<a:pPr indent="-N">` 用于把首行
-      // 拉回，但作者通常省略 marL，因为 PPT 对带 bullet 的段默认套用 marL=N
-      // 让 bullet 落在元素左边沿、body 落在 +N 缩进。我们 marL 只在显式存在
-      // 时设置，缺省时 first-line 跑到 element 外，bullet 会和左侧编号圆
-      // (slide 3) 之类的相邻元素重叠。指标段（有 bullet 且 indent<0 且无
-      // 显式 marL）按 PPT 默认补 marL = -indent。
+      // PowerPoint's default for a hanging indent: `<a:pPr indent="-N">` pulls the
+      // first line back, but authors usually leave marL out, because PowerPoint
+      // assumes marL=N for a paragraph with a bullet: the bullet sits on the left
+      // edge of the element and the body at +N. Without that default the first line
+      // starts outside the element and the bullet overlaps its neighbour. So a
+      // paragraph with a bullet, indent<0 and no explicit marL gets marL = -indent.
       let effectiveMarginLeft = merged.marginLeft;
-      // 标记 marL 是否为「合成」(无真实 marL、按 -indent 补)。合成意味着 bullet 紧贴
-      // element 左沿、可能压住相邻形状（slide 3 编号圆）；真实 marL 则 bullet 落在
-      // marL+indent 的悬挂位、不贴边。下方 bullet 槽位的 symbol padding 据此区分。
+      // Whether marL is synthesized (not in the file, taken from -indent). If so,
+      // the bullet touches the left edge of the element and may cover a neighbouring
+      // shape; with a real marL it hangs at marL+indent, away from the edge. The
+      // padding of a symbol bullet's slot below depends on this.
       let marginLeftSynthesized = false;
       if (
         (effectiveMarginLeft === undefined || effectiveMarginLeft === 0) &&
@@ -1050,14 +1042,18 @@ export function renderTextBody(
         return tabPx;
       };
 
-      // ── 行首 tab/空格缩进折叠 ──────────────────────────────────────────
-      // PowerPoint 用「前导 \t (+a:tabLst) 和/或前导空格」把标题/列表行推到图标右侧。
-      // 裸 \t（white-space:pre + tab-size）和空格折出的空 inline-block 占位在原样吐
-      // HTML 的渲染器里没问题，但 a2m 编辑画布走 ProseMirror 重新解析：绝对行高那条路
-      // 产出的「外层 div + 行 wrapper div」嵌套里 text-indent 首行缩进继承不可靠（实测
-      // margin-left 生效、text-indent 丢失）。因此把行首空白折进 margin-left（整块右移）
-      // ——每条图标行都是单行，整块右移与首行缩进视觉等价，raw-HTML 也一致；取值复用既有
-      // tabPx / 0.25em。仅在「行首含 tab」时折叠，并把已折叠的行首空白从 run 剥掉（见下 run 循环）。
+      // ── Folding leading tabs and spaces into the indent ────────────────
+      // PowerPoint files use leading tabs (with a:tabLst) and/or spaces to push a
+      // title or list line to the right of an icon. A renderer that outputs the HTML
+      // as it is handles a bare \t (white-space:pre + tab-size) and the empty
+      // inline-block that spaces turn into. An editor that parses the HTML again
+      // with ProseMirror does not: in the nesting of an outer div and one wrapper
+      // div per line, which absolute line heights produce, margin-left survives and
+      // text-indent is lost. So the leading whitespace is folded into margin-left.
+      // These lines are single, so moving the whole block looks the same as
+      // indenting its first line. The widths reuse tabPx / 0.25em. Folding happens
+      // only when the line starts with a tab, and the folded whitespace is stripped
+      // from the runs (see the run loop below).
       let leadingStripChars = 0;
       let leadingFoldedTabs = 0;
       let leadingFoldPx = 0;
@@ -1088,8 +1084,9 @@ export function renderTextBody(
           // A custom a:tabLst stop is an ABSOLUTE column. A leading tab advances
           // the text to that stop; if the stop sits at/behind the paragraph marL
           // it can't move text backwards, so the tab adds nothing to marginLeft.
-          // (slide 14 的窄卡片：tab pos≈35.5px < marL≈49px，旧逻辑 derived<1 退回
-          // 96px 默认网格，把首段错误推到 marL+96=145px。)只有「无自定义 tabLst」用 96。
+          // (Example: a tab at 35.5px behind a marL of 49px. Falling back to the
+          // default 96px grid would wrongly push the paragraph to marL+96=145px.)
+          // Only a paragraph without its own tabLst uses 96.
           const firstStop = merged.tabStopsPx?.[0];
           const ml = effectiveMarginLeft ?? 0;
           const tabAdvance = firstStop !== undefined ? Math.max(0, firstStop - ml) : 96;
@@ -1106,9 +1103,9 @@ export function renderTextBody(
         if (leadingFoldPx > 0 || leadingFoldEm > 0) {
           let mlPx = (effectiveMarginLeft ?? 0) + leadingFoldPx;
           // Clamp against the frame width: a tabLst stop is an absolute column
-          // that may sit past a narrow box (slide 14 的窄卡片 firstStop≈145px vs
-          // 宽 123px)。不裁剪的话 margin-left 吃光整框，CJK 文本逐字竖排。保留至少
-          // 半个框宽给文本列；宽框（如 388px）下不会触发，行为不变。
+          // that may sit past a narrow box (e.g. a stop at 145px in a box 123px wide).
+          // Unclamped, margin-left takes the whole box and CJK text wraps one char per
+          // line. Keep at least half of the box for the text; a wide box never gets here.
           const frameW = options?.frameWidthPx;
           if (frameW && frameW > 0) {
             const maxMlPx = Math.max(0, frameW - frameW * 0.5);
@@ -1126,7 +1123,7 @@ export function renderTextBody(
       // text-indent: when a leading tab folded but its stop is at/behind marL
       // (leadingFoldPx === 0), the tab still nudges the FIRST line forward to the
       // stop — wrapped lines stay at marL. Position the first line at the stop so
-      // it clears a left-side icon (slide 14 图标与首字重叠). a2m drops text-indent
+      // it clears a left-side icon. An editor that drops text-indent
       // → first line falls back to marL(≥stop here), still clearing the icon.
       const tabStopBehindMargin =
         leadingSawTab && leadingFirstStop !== undefined && leadingFoldPx === 0;
@@ -1136,13 +1133,9 @@ export function renderTextBody(
       } else if (merged.textIndent !== undefined) {
         paraCssParts.push(`text-indent: ${merged.textIndent}px`);
       }
-      // OOXML: when <a:lnSpc> is absent at every level of the cascade, the
-      // implicit default is "single spacing" = 1.0. We fall back to that so
-      // the browser doesn't take over with `line-height: normal` (~1.2 for
-      // most fonts, sometimes much larger for CJK with tall typo metrics),
-      // which causes multi-paragraph body text to overflow its container
-      // and visibly stack/overlap.
-      const effectiveLineHeight = merged.lineHeight ?? '1';
+      // Preserve saved font leading for simple auto-fit labels. Other frames
+      // retain the established explicit/default single-spacing behavior.
+      const effectiveLineHeight = savedAutoFitLineHeight ?? merged.lineHeight ?? '1';
       paraCssParts.push(`line-height: ${effectiveLineHeight}`);
       // Determine effective font size for percentage-based spacing
       // Use defRPr or first run's font size, fallback to 12pt
@@ -1153,22 +1146,60 @@ export function renderTextBody(
           if (sz !== undefined) effectiveFontSize = sz / 100;
         }
       }
+      const inheritedFontSize = effectiveFontSize;
       if (paragraph.runs.length > 0 && paragraph.runs[0].properties) {
         const sz = paragraph.runs[0].properties.numAttr('sz');
         if (sz !== undefined) effectiveFontSize = sz / 100;
       }
 
+      // Office may hang the blank half of a final full-width punctuation mark.
+      // Only recover a short CJK line that fits after this half-em compression;
+      // do not disable wrapping or resize the text frame for ordinary prose.
+      const paragraphText = paragraph.runs.map((r) => r.text ?? '').join('');
+      const bp = textBody.bodyProperties;
+      const availableWidth =
+        (options?.punctuationFrameWidthPx ?? options?.frameWidthPx ?? 0) -
+        emuToPx(
+          (options?.cellMargins?.lIns ?? bp?.numAttr('lIns') ?? 91440) +
+            (options?.cellMargins?.rIns ?? bp?.numAttr('rIns') ?? 91440),
+        );
+      const emWidth = (effectiveFontSize * 4) / 3;
+      const compactFinalPunctuation =
+        merged.hangingPunctuation === true &&
+        !noWrap &&
+        (!bp?.attr('vert') || bp.attr('vert') === 'horz') &&
+        (bp?.numAttr('numCol') ?? 1) === 1 &&
+        (bp?.child('normAutofit').numAttr('fontScale') ?? 100000) === 100000 &&
+        !merged.marginLeft &&
+        !merged.textIndent &&
+        !merged.bulletChar &&
+        !merged.bulletAutoNum &&
+        /^[\u3400-\u9fff]{1,12}[，。！？；：、]$/.test(paragraphText) &&
+        paragraphText.length * emWidth > availableWidth &&
+        (paragraphText.length - 0.5) * emWidth <= availableWidth &&
+        !(merged.defRPrs ?? []).some((r) => r.numAttr('spc') || r.numAttr('baseline')) &&
+        paragraph.runs.every(
+          (r) =>
+            !r.ommlXml &&
+            !r.properties?.numAttr('spc') &&
+            !r.properties?.numAttr('baseline') &&
+            (r.properties?.numAttr('sz') ?? inheritedFontSize * 100) === effectiveFontSize * 100,
+        );
+      const lastTextRun = [...paragraph.runs].reverse().find((r) => !!r.text);
+
       // Empty paragraph (no visible runs → renders as a bare <br/>): PowerPoint
       // sizes the blank line from its end-of-paragraph mark (endParaRPr). Without
       // a font-size the <br/> collapses to the container default and the blank
-      // line reserves too little height — e.g. slide 27 用两行空段为下方"浮"在
-      // 文本框上的独立公式预留高度，空段过矮会让后续正文上移、与公式重叠。
+      // line reserves too little height — e.g. two blank paragraphs that make room
+      // for a separate formula floating over the text box: too low, and the text
+      // after them moves up and overlaps the formula.
       // Whitespace-only paragraphs (just tabs/spaces) are pure spacers: their
       // glyphs get stripped by the leading-tab fold, so they must be sized like
       // empty paragraphs (font-size at the <p>, from the run/endParaRPr) or the
-      // line-height collapses to the container default. slide 4 的绿块用一段
-      // sz=3600 + 仅含 \t 的空段把编号顶到图标下方；按 .length>0 判它"非空"会丢掉
-      // 36pt 行高，编号塌回去压在图标上。用 trim() 把纯空白段也当空段处理。
+      // line-height collapses to the container default. Example: a paragraph with
+      // sz=3600 and only a \t pushes a number below an icon. Testing .length>0 would
+      // call it non-empty and lose its 36pt line, and the number would land on the
+      // icon. trim() treats a whitespace-only paragraph as an empty one.
       const paraHasVisibleRuns = paragraph.runs.some(
         (r) => r.text != null && r.text.trim().length > 0,
       );
@@ -1192,7 +1223,7 @@ export function renderTextBody(
       // (blank) paragraph is a pure spacer — PowerPoint reserves exactly lnSpc ×
       // fontSize for it, with no extra half-leading above. Adding padding-top to
       // blank lines over-reserves height; on decks that stack several blank
-      // paragraphs to push a bottom block down (slide 10 绿色提示条) the drift
+      // paragraphs to push a bottom block down the drift
       // accumulates and the bottom text slips below its box.
       if (
         paraHasVisibleRuns &&
@@ -1208,7 +1239,7 @@ export function renderTextBody(
         }
       }
 
-      // 首段 spcBef / 末段 spcAft 仅在 bodyPr@spcFirstLastPara=1 时计入
+      // The first spcBef and the last spcAft count only with bodyPr@spcFirstLastPara=1.
       const applySpaceBefore = !isFirstPara || spcFirstLastPara;
       const applySpaceAfter = !isLastPara || spcFirstLastPara;
       if (applySpaceBefore && merged.spaceBefore !== undefined && merged.spaceBefore !== 0) {
@@ -1260,12 +1291,17 @@ export function renderTextBody(
       // text frame. Using a fixed-height div with overflow: visible keeps each
       // line's layout footprint at exactly spcPts, matching PowerPoint behavior
       // even for single-line paragraphs.
-      // tab-size 仅服务于折叠之后仍剩余的 tab（非行首 tab，少见）；行首 tab 已折进 margin-left。
+      // tab-size only serves the tabs left after folding (rare, not at the start of a
+      // line); leading tabs are already part of margin-left.
       const totalTabs = paragraph.runs.reduce(
         (n, r) => n + (r.text ? (r.text.match(/\t/g)?.length ?? 0) : 0),
         0,
       );
-      if (totalTabs - leadingFoldedTabs > 0) {
+      const useTabColumns =
+        totalTabs > leadingFoldedTabs &&
+        // Formula layout cannot be measured with plain-text canvas metrics.
+        !paragraph.runs.some((run) => run.ommlXml);
+      if (totalTabs - leadingFoldedTabs > 0 && !useTabColumns) {
         paraCssParts.push(`tab-size: ${resolveTabPx().toFixed(2)}px`);
       }
       if (noWrap) {
@@ -1285,6 +1321,9 @@ export function renderTextBody(
       // content; emitting an inline <span> before a block-level wrapper <div>
       // would push the content onto the next line and shift the whole paragraph.
       let bulletHtml = '';
+      let bulletSlotWidthPx = 0;
+      let tabBulletText = '';
+      let tabBulletStyle = '';
       if (bulletPrefix) {
         // Compute the first-run effective style once so the bullet can inherit
         // color, font-size, AND font-family from it. Without this, auto-number
@@ -1346,42 +1385,49 @@ export function renderTextBody(
             : baseSize;
         const bSizeCss = `font-size: ${bulletPt.toFixed(1)}pt;`;
 
-        // hanging-indent 段的 bullet 用 inline-block 占满「悬挂缩进区域」的槽位：
-        // bullet 落在 marL+indent（首行起点），槽位把首行正文推到 element_x + marL，
-        // 与 body 续行的左缩进对齐——这就是 PowerPoint 通过 bullet+tab 实现的视觉效果。
-        // 不用 inline-block 时正文紧贴 bullet 字形右侧（例如 slide 3 row 05
-        // "■" 紧挨 "传承"），与 body 续行形成台阶状错位。
+        // The bullet of a hanging-indent paragraph fills the hanging area with an
+        // inline-block slot: the bullet sits at marL+indent, where the first line
+        // starts, and the slot pushes the text to element_x + marL, in line with the
+        // wrapped lines. This is what PowerPoint achieves with bullet + tab. Without
+        // the slot the text touches the bullet glyph and the wrapped lines are
+        // indented further than the first one.
         const useBulletSlot =
           effectiveMarginLeft !== undefined &&
           effectiveMarginLeft > 0 &&
           merged.textIndent !== undefined &&
           merged.textIndent < 0;
         if (useBulletSlot) {
-          // 槽宽 = 悬挂缩进量 |indent|（不是 marL）。<p> 上 margin-left:marL + text-indent:indent
-          // 已把首行起点定在 marL+indent；槽位只需补满到 marL，所以宽度是 |indent|。
-          // 若错用 marL：当真实 marL ≫ |indent|（如 slide 2「在集体中成长」右框 marL=78/indent=-30）
-          // 时，过宽的槽把正文推到 marL+|indent| 之外、bullet 离正文很远。slide 3 那种「无显式 marL、
-          // 由 -indent 合成 marL」的情形 marL==|indent|，取值不变、不受影响。
+          // The slot is |indent| wide, not marL: margin-left:marL and text-indent:indent
+          // on the <p> already start the first line at marL+indent, so the slot only has
+          // to reach marL. With marL as its width, a real marL much larger than |indent|
+          // (e.g. 78 and -30) would push the text past marL, far from its bullet. For a
+          // synthesized marL the two are equal.
           const slotWidthPx = -(merged.textIndent ?? 0);
-          // symbol bullet 的字形对齐：
-          // - 合成 marL（无真实 marL、bullet 紧贴 element 左沿、可能压住相邻形状，如 slide 3 编号圆）：
-          //   在槽内补 padding-left:16px 把 ■ 往右推、避开相邻形状光晕；body 位置不变。
-          // - 真实 marL：bullet 落在 marL+indent 的悬挂位（左对齐，无 padding），与 PPT 一致
-          //   （slide 2 右框 ■ 实测落在 marL+indent，加 padding 反而把 ■ 顶到正文上）。
+          bulletSlotWidthPx = slotWidthPx;
+          // Where a symbol bullet's glyph goes:
+          // - Synthesized marL (the bullet touches the left edge of the element and may
+          //   cover a neighbouring shape): padding-left:16px inside the slot moves the
+          //   glyph to the right, clear of that shape; the body does not move.
+          // - Real marL: the glyph hangs at marL+indent (left-aligned, no padding), as in
+          //   PowerPoint. Padding would push it onto the text.
           const symbolSlotPad = marginLeftSynthesized
             ? 'padding-left:16px;box-sizing:border-box;'
             : 'box-sizing:border-box;';
-          // 普通 list bullet（•/◦ 等非 symbol-font 字形）在槽位内靠右、贴近正文，
-          // 留一个 0.4em 的小间距，续行左缩进不变、仍与首行正文对齐。
+          // An ordinary list bullet (•, ◦ and other glyphs that are not from a symbol
+          // font) goes to the right of the slot, 0.4em before the text. Wrapped lines
+          // keep their indent and stay in line with the first one.
           const slotPad = isSymbolBullet
             ? symbolSlotPad
             : 'text-align:right;padding-right:0.4em;box-sizing:border-box;';
-          // text-indent:0 — hanging-indent 段在 <p> 上带 `text-indent:-N`，而 CSS text-indent
-          // 会被 display:inline-block 的槽位 span 当作块级容器继承，把槽内 bullet 字形再左移 N，
-          // 落到 element 左外（slide 3 的 ■ 飞到左侧编号圆上）。在槽位上显式归零切断继承，bullet
-          // 字形稳定落在 padding 处，body 与续行仍由 <p> 的 margin-left/text-indent 控制不受影响。
+          // text-indent:0 — a hanging-indent paragraph has `text-indent:-N` on the <p>.
+          // CSS lets the inline-block slot inherit it as a block container, which would
+          // move the glyph another N to the left, outside the element. Resetting it on
+          // the slot keeps the glyph at its padding; the body and the wrapped lines are
+          // still placed by the <p>.
           bulletHtml = `<span style="display:inline-block;width:${slotWidthPx}px;text-indent:0;${slotPad}${bFontCss}${bSizeCss}color: ${bColor};">${escapeHtml(displayChar)}</span>`;
         } else {
+          tabBulletText = `${displayChar} `;
+          tabBulletStyle = `${bFontCss}${bSizeCss}`;
           bulletHtml = `<span style="${bFontCss}${bSizeCss}color: ${bColor};">${escapeHtml(displayChar)} </span>`;
         }
       }
@@ -1395,16 +1441,18 @@ export function renderTextBody(
         // than spcPts (e.g. 15pt glyphs ≈ 30px vs a 19.15pt≈25.5px pitch); with
         // `min-height` Chrome grows the line box to that content area, so every
         // absolute-spaced line is a few px too tall. Stacked over a column the drift
-        // pushes bottom blocks down — e.g. 后勤 slide 10/11 绿色提示框文字下溢/未居中。
+        // pushes bottom blocks down and out of their boxes.
         // Trade-off: a single logical paragraph whose text SOFT-wraps to >1 visual
         // line will overflow this fixed-height box (overlapping the next paragraph),
         // since one wrapper == one logical line. Explicit line breaks are safe (each
         // `\n` opens its own wrapper). Acceptable here: absolute-spaced paragraphs in
         // these decks are single-line; matching the line pitch matters more.
-        // min-height(而非 height)：固定 height 能精确还原 PPT 行距，但被就地编辑(增删行)后
-        // 无法 reflow——多出的行 overflow 到盒外，且"实时编辑态"与"保存→重解析态"对不齐。
-        // a2m 是编辑器，编辑一致性优先：改用 min-height，编辑增删行时盒子能撑高、两态一致。
-        // 代价：CJK 字体内容区略高于 spcPts 时单行可能高几 px（行距漂移），由回归把关。
+        // min-height, not height: a fixed height matches PowerPoint's line pitch
+        // exactly, but cannot reflow once the text is edited in place: added lines
+        // overflow the box, and the text looks different while editing and after it is
+        // saved and parsed again. With min-height the box grows with the edit. The
+        // cost: a single line may be a few px too tall when the content area of a CJK
+        // font is slightly higher than spcPts.
         html += `<div style="min-height: ${merged.lineHeight};overflow: visible">`;
         currentLineDivOpen = true;
       };
@@ -1425,16 +1473,17 @@ export function renderTextBody(
       } else {
         // legacy <p> path: bullet first, then a blank-line filler for an otherwise
         // empty paragraph. Use &nbsp; (NOT <br/>): a trailing <br/> renders as 1 line
-        // in raw-HTML renderers, but a2m 的 ProseMirror 会在末尾 hard_break 后再补一个
-        // trailingBreak（<br><br>）→ 空段变成 2 行，累积把下方正文/图标整体压下去
-        // （图标与行错位、绿框文字被挤出）。&nbsp; 在两端都恰好是 1 行
-        // （高度 = font-size × line-height），不会被 ProseMirror 加倍。
+        // in raw-HTML renderers, but ProseMirror adds a trailingBreak after a hard_break
+        // at the end (<br><br>), so an empty paragraph becomes 2 lines and everything
+        // below it moves down. &nbsp; is exactly 1 line in both
+        // (height = font-size × line-height).
         html += bulletHtml;
         // Blank-line filler: an empty <p> reserves NO height (height 0) regardless
         // of font-size/line-height — it needs an inline box. Emit &nbsp; whenever
         // the paragraph has no VISIBLE runs, which now also covers whitespace-only
         // spacer paragraphs whose tab/space runs get stripped by the leading fold
-        // (slide 4 绿块的 sz=3600 空段：少了 &nbsp; 就塌成 0 高，编号顶回图标上)。
+        // (without it an empty paragraph with sz=3600 has no height, and the content
+        // below it moves up).
         if (!paraHasVisibleRuns) {
           html += '&nbsp;';
         }
@@ -1445,6 +1494,52 @@ export function renderTextBody(
       let prevStyleStr: string | null = null;
       let prevIsLink = false;
       let accumulatedText = '';
+      let tabCursorPx =
+        (tabStopBehindMargin
+          ? leadingFirstStop!
+          : (finalMarginLeftPx ?? 0) + (merged.textIndent ?? 0)) + bulletSlotWidthPx;
+      // Use actual browser font metrics to decide which stop follows the text.
+      // The output contains fixed column widths, so consumers need no tab support.
+      const tabMeasure =
+        useTabColumns && typeof OffscreenCanvas !== 'undefined'
+          ? new OffscreenCanvas(1, 1).getContext('2d')
+          : null;
+      const measureTabText = (text: string, paintStyle: string): number => {
+        // Read the same resolved CSS we emit, including table overrides and caps.
+        const sizePx =
+          // Baseline shifts append a smaller font-size; CSS uses the last declaration.
+          (Number(
+            Array.from(paintStyle.matchAll(/font-size: ([\d.]+)pt/g)).pop()?.[1] ??
+              effectiveFontSize,
+          ) *
+            4) /
+          3;
+        const spacingPx =
+          (Number(paintStyle.match(/letter-spacing: (-?[\d.]+)pt/)?.[1] ?? 0) * 4) / 3;
+        if (paintStyle.includes('text-transform: uppercase')) text = text.toUpperCase();
+        let width: number;
+        if (tabMeasure) {
+          const family = paintStyle.match(/font-family: ([^;]+)/)?.[1] ?? 'Arial';
+          const italic = paintStyle.includes('font-style: italic') ? 'italic ' : '';
+          const bold = paintStyle.includes('font-weight: bold') ? 'bold ' : '';
+          const caps = paintStyle.includes('font-variant: small-caps') ? 'small-caps ' : '';
+          tabMeasure.font = `${italic}${caps}${bold}${sizePx}px ${family}`;
+          tabMeasure.fontKerning = paintStyle.includes('font-kerning: none') ? 'none' : 'normal';
+          width = tabMeasure.measureText(text).width;
+        } else {
+          // Deterministic fallback for server-side imports without a canvas.
+          width = Array.from(text).reduce(
+            (sum, char) =>
+              sum + (char === ' ' ? 0.25 : char.charCodeAt(0) > 255 ? 1 : 0.5) * sizePx,
+            0,
+          );
+        }
+        return width + Array.from(text).length * spacingPx;
+      };
+
+      if (useTabColumns && tabBulletText) {
+        tabCursorPx += measureTabText(tabBulletText, tabBulletStyle);
+      }
 
       const flushAccumulatedRun = () => {
         if (!accumulatedText || prevStyleStr === null) return;
@@ -1453,8 +1548,8 @@ export function renderTextBody(
       };
 
       for (const run of paragraph.runs) {
-        // Inline formula run (公式与正文混排): render as inline KaTeX so the
-        // surrounding 中文 isn't lost and the formula isn't pulled out into its
+        // Inline formula run (a formula within a line of text): render as inline KaTeX
+        // so the surrounding text isn't lost and the formula isn't pulled out into its
         // own stacked block. Falls back to the formula's plain text on failure.
         if (run.ommlXml) {
           flushAccumulatedRun();
@@ -1472,17 +1567,20 @@ export function renderTextBody(
             mathColorNode && mathColorNode.exists()
               ? resolveColorToCss(mathColorNode, ctx)
               : (mStyle.color ?? options?.fontRefColor ?? '#000000');
-          const latex = ommlToLatex(run.ommlXml);
+          const latex = ommlToLatexJs(run.ommlXml);
           let mathHtml = '';
           if (latex) {
             try {
               // throwOnError:true so invalid LaTeX throws → we fall back to the
               // formula's plain text below, instead of KaTeX printing the raw
-              // source in red (the "红色 LaTeX 乱码" reviewers flagged).
-              mathHtml = katex.renderToString(latex, {
-                displayMode: false,
-                throwOnError: true,
-              });
+              // source in red.
+              mathHtml = katex.renderToString(
+                latex,
+                safeKatexOptions({
+                  displayMode: false,
+                  throwOnError: true,
+                }),
+              );
             } catch {
               mathHtml = '';
             }
@@ -1495,6 +1593,7 @@ export function renderTextBody(
           continue;
         }
         if (run.text === '\n') {
+          tabCursorPx = finalMarginLeftPx ?? 0;
           flushAccumulatedRun();
           prevStyleStr = null;
           if (useLineWrappers) {
@@ -1535,8 +1634,8 @@ export function renderTextBody(
         }
 
         let runText = run.text ?? '';
-        // 剥掉已折叠进段落 text-indent 的行首空白（见上「行首缩进折叠」）；
-        // 完全由空白构成的行首 run 折叠后为空，直接跳过不再输出。
+        // Strip the leading whitespace that was folded into the paragraph's indent
+        // (see above). A run that held nothing else is empty now and is skipped.
         if (leadingStripChars > 0 && runText) {
           let k = 0;
           while (
@@ -1550,34 +1649,68 @@ export function renderTextBody(
           if (k > 0) runText = runText.slice(k);
           if (runText === '') continue;
         }
-        // <a:fld type="..."> 动态字段——OOXML 里 fld 节点常没有 <a:t> 子节点
-        // (PPT 在显示时算出来塞进去)，导致 parser 拿到空字符串。常见的几种：
-        //   - slidenum: 当前页码（1-based）
-        //   - datetime / datetime1..n: 当前日期，先用占位 mm/dd/yyyy 跑通；
-        //     真要精确格式化交给上层
-        // 其它没识别的 fld 类型保留 parser 的原文本（多半也是空的）。
+        // <a:fld type="..."> is a dynamic field. The node often has no <a:t> child,
+        // because PowerPoint computes the text when it shows the slide, so the parser
+        // gets an empty string. The usual ones:
+        //   - slidenum: the number of the slide (1-based)
+        //   - datetime / datetime1..n: the current date, as mm/dd/yyyy for now; exact
+        //     formatting is up to the caller
+        // Any other type keeps the text from the parser (mostly empty as well).
         if ((run as { fldType?: string }).fldType) {
           const type = (run as { fldType?: string }).fldType;
           if (type === 'slidenum') {
             if (!runText) runText = String(ctx.slide.index + 1);
           }
         }
-        if (run.properties) {
-          const symNode = run.properties.child('sym');
-          if (symNode.exists()) {
-            const symTypeface = symNode.attr('typeface');
-            if (isSymbolFont(symTypeface)) {
-              runText = Array.from(runText)
-                .map((ch) => symbolFontCharToUnicode(ch, symTypeface!))
-                .join('');
-            }
-          }
-        }
-        const inner = formatRunTextForHtml(runText);
+        runText = mapRunSymbols(runText, run.properties);
+        const inner =
+          compactFinalPunctuation && run === lastTextRun
+            ? formatRunTextForHtml(runText.slice(0, -1)) +
+              `<span${options?.punctuationFrameWidthPx !== undefined ? ' data-pptx-hanging-punctuation="true"' : ''} style="display:inline-block;width:0.5em">${escapeHtml(runText.slice(-1))}</span>`
+            : formatRunTextForHtml(runText);
         const tabStyleSuffix = runText.includes('\t') ? ';white-space: pre' : '';
 
         const styleStr = runStylesToCssString(runStyle, run, options, ctx) + tabStyleSuffix;
         const isLink = !!runStyle.hlinkClick;
+
+        if (useTabColumns) {
+          flushAccumulatedRun();
+          prevStyleStr = null;
+          const paintStyle = runStylesToCssString(runStyle, run, options, ctx);
+          const paint = (text: string) =>
+            isLink
+              ? `<a href="${escapeHtmlAttr(runStyle.hlinkClick!)}" target="_blank" rel="noopener noreferrer" style="${paintStyle}">${formatRunTextForHtml(text)}</a>`
+              : `<span style="${paintStyle}">${formatRunTextForHtml(text)}</span>`;
+          const lines = runText.split('\n');
+          for (let line = 0; line < lines.length; line++) {
+            if (line > 0) {
+              html += '<br/>';
+              tabCursorPx = finalMarginLeftPx ?? 0;
+            }
+            const parts = lines[line].split('\t');
+            for (let part = 0; part < parts.length; part++) {
+              const text = parts[part];
+              const textEndPx = tabCursorPx + measureTabText(text, paintStyle);
+              if (part < parts.length - 1) {
+                const grid = merged.defaultTabSizePx ?? 96;
+                const stop =
+                  merged.tabStopsPx?.find((pos) => pos > textEndPx + 0.01) ??
+                  (Math.floor((textEndPx + 0.01) / grid) + 1) * grid;
+                const widthPt = ((stop - tabCursorPx) * 3) / 4;
+                // Server estimates can undercount wide glyphs. Let their columns
+                // grow to the painted text width so following content cannot overlap.
+                const minWidth = tabMeasure ? '' : 'min-width:max-content;';
+                html += `<span data-pptx-tab-column="true" style="display:inline-block;width:${widthPt.toFixed(2)}pt;${minWidth}text-indent:0;text-align:left;white-space:pre;">${text ? paint(text) : ''}</span>`;
+                tabCursorPx = stop;
+              } else if (text) {
+                html += paint(text);
+                tabCursorPx = textEndPx;
+              }
+            }
+          }
+          prevIsLink = false;
+          continue;
+        }
 
         if (isLink) {
           flushAccumulatedRun();
@@ -1634,7 +1767,7 @@ export function renderTextBody(
     const tIns = bp.numAttr('tIns') ?? cm?.tIns ?? DEFAULT_V_INSET;
     const bIns = bp.numAttr('bIns') ?? cm?.bIns ?? DEFAULT_V_INSET;
     const pt = (emu: number) => parseFloat((emu / 12700).toFixed(2));
-    html = `<div style="padding: ${pt(tIns)}pt ${pt(rIns)}pt ${pt(bIns)}pt ${pt(lIns)}pt;">${html}</div>`;
+    html = `<div data-pptx-text-insets="true" style="padding: ${pt(tIns)}pt ${pt(rIns)}pt ${pt(bIns)}pt ${pt(lIns)}pt;">${html}</div>`;
   }
 
   return html;
@@ -1663,13 +1796,16 @@ function runStylesToCssString(
   }
 
   const decorations: string[] = [];
-  if (runStyle.underline) decorations.push('underline');
+  // Text hyperlinks have their own underline, independent of ordinary rPr u.
+  // Shape hyperlinks never enter this run-level styling path.
+  if (runStyle.hlinkClick || runStyle.underline) decorations.push('underline');
   if (runStyle.strikethrough) decorations.push('line-through');
   if (decorations.length > 0) {
     parts.push(`text-decoration: ${decorations.join(' ')}`);
   }
 
-  // Color priority: explicit run rPr > hlink theme color > cellTextColor (table style tcTxStyle) > fontRef (shape style) > inherited styles > black default
+  // Resolve the ordinary text fill first; the hyperlink color policy below
+  // can override it with the document theme color.
   // cellTextColor from table style overrides inherited cascade colors but yields to explicit run/paragraph solidFill/gradFill.
   // fontRefColor overrides inherited styles but yields to explicit run solidFill/gradFill.
   const hasExplicitRunColor =
@@ -1683,14 +1819,16 @@ function runStylesToCssString(
     effectiveColor = runStyle.color;
   }
 
-  // Hyperlink default color: when the run is a hyperlink and has no explicit
-  // solidFill on its own rPr, use the theme's hlink color.  This matches
-  // PowerPoint behaviour where hyperlink text defaults to the hlink scheme color.
-  if (runStyle.hlinkClick && !hasExplicitRunColor) {
-    const hlinkHex = ctx.theme.colorScheme.get('hlink');
-    if (hlinkHex) {
-      effectiveColor = hlinkHex.startsWith('#') ? hlinkHex : `#${hlinkHex}`;
-    }
+  // Text hyperlinks use the theme color unless Office's hlinkClr explicitly
+  // selects the text fill. Visible URL text and named links follow the same rule.
+  const hyperlinkThemeColor =
+    runStyle.hlinkClick && runStyle.hyperlinkColor !== 'tx'
+      ? ctx.theme.colorScheme.get('hlink')
+      : undefined;
+  if (hyperlinkThemeColor) {
+    effectiveColor = hyperlinkThemeColor.startsWith('#')
+      ? hyperlinkThemeColor
+      : `#${hyperlinkThemeColor}`;
   }
 
   if (effectiveColor) {
@@ -1698,14 +1836,6 @@ function runStylesToCssString(
   } else {
     // No explicit color from run/paragraph/style: use black so text does not inherit page CSS (e.g. body { color: #e0e0e0 })
     parts.push('color: #000000');
-  }
-
-  // Gradient text fill: use background-clip to paint text with gradient
-  if (runStyle.textGradientCss) {
-    parts.push(`background: ${runStyle.textGradientCss}`);
-    parts.push('-webkit-background-clip: text');
-    parts.push('background-clip: text');
-    parts.push('color: transparent');
   }
 
   // Text outline (a:ln on rPr) and noFill handling
@@ -1781,8 +1911,8 @@ function runStylesToCssString(
     // PowerPoint renders ANY baseline-shifted (super/subscript) run at a reduced
     // size, regardless of how small the shift is. Some decks abuse a tiny shift
     // (e.g. baseline=5000 → 5%) together with an inflated sz to fake normal text
-    // (slide 14 的标题首段 sz=2000+baseline=5000，PPT 实际按 ~0.65 缩到 13pt =
-    // 正文字号)。之前只在 |shift|≥20% 时缩，导致这类首段被放大成 20pt。
+    // (e.g. sz=2000 with baseline=5000, which PowerPoint shows at ~0.65 = 13pt).
+    // Shrinking only from |shift|≥20% on would show such text at 20pt.
     parts.push(`font-size: ${fontSize * 0.65}pt`);
   }
 

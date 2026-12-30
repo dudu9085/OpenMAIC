@@ -1,68 +1,123 @@
-# ---- Stage 1: Base ----
-FROM node:22-alpine AS base
+# syntax=docker/dockerfile:1
 
-RUN apk add --no-cache libc6-compat
-RUN corepack enable && corepack prepare pnpm@10.28.0 --activate
+# ---- Stage 1: Base ----
+FROM node:24-trixie-slim AS base
+
+ARG NPM_REGISTRY=""
+
+RUN npm_registry="$NPM_REGISTRY"; \
+    while [ "${npm_registry%/}" != "$npm_registry" ]; do \
+      npm_registry="${npm_registry%/}"; \
+    done; \
+    if [ -n "$npm_registry" ]; then \
+      export COREPACK_NPM_REGISTRY="$npm_registry"; \
+    fi && \
+    corepack enable && \
+    corepack prepare pnpm@10.28.0 --activate
 
 WORKDIR /app
 
 # ---- Stage 2: Dependencies ----
 FROM base AS deps
 
-# Native build tools for sharp, @napi-rs/canvas
-RUN apk add --no-cache python3 build-base g++ cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev
+ARG NPM_REGISTRY
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/ ./packages/
-COPY scripts/ ./scripts/
 
-RUN pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm-store,target=/root/.local/share/pnpm/store \
+    npm_registry="$NPM_REGISTRY"; \
+    while [ "${npm_registry%/}" != "$npm_registry" ]; do \
+      npm_registry="${npm_registry%/}"; \
+    done; \
+    if [ -n "$npm_registry" ]; then \
+      pnpm config set registry "$npm_registry"; \
+    fi && \
+    pnpm install --frozen-lockfile --ignore-scripts
 
 # ---- Stage 3: Builder ----
-FROM base AS builder
+FROM deps AS builder
 
-ARG NEXT_PUBLIC_PERSISTENCE
-ARG NEXT_PUBLIC_PERSISTENCE_TOKEN
+ARG ALLOWED_FRAME_ANCESTORS
+ARG INTERACTIVE_ASSET_BASE_URL
 ARG NEXT_PUBLIC_MAIC_EDITOR_ENABLED
 ARG NEXT_PUBLIC_PI_CHAT_ENABLED
+ARG NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED
 ARG NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI
 ARG NEXT_PUBLIC_ENABLE_VIDEO_EXPORT
-ARG NEXT_PUBLIC_ENABLE_PPTX_IMPORT
-ENV NEXT_PUBLIC_PERSISTENCE=$NEXT_PUBLIC_PERSISTENCE
-ENV NEXT_PUBLIC_PERSISTENCE_TOKEN=$NEXT_PUBLIC_PERSISTENCE_TOKEN
+ARG NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION
+ARG NEXT_PUBLIC_WORKBENCH_ENABLED
+# Previous name of NEXT_PUBLIC_WORKBENCH_ENABLED, still read for one release.
+ARG NEXT_PUBLIC_PRO_WORKBENCH_ENABLED
+ENV ALLOWED_FRAME_ANCESTORS=$ALLOWED_FRAME_ANCESTORS
+ENV INTERACTIVE_ASSET_BASE_URL=$INTERACTIVE_ASSET_BASE_URL
 ENV NEXT_PUBLIC_MAIC_EDITOR_ENABLED=$NEXT_PUBLIC_MAIC_EDITOR_ENABLED
-ENV NEXT_PUBLIC_PI_CHAT_ENABLED=$NEXT_PUBLIC_PI_CHAT_ENABLED
+ENV NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED=$NEXT_PUBLIC_COURSEWARE_REFERENCE_ENABLED
 ENV NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI=$NEXT_PUBLIC_SHOW_VOCATIONAL_TEST_UI
 ENV NEXT_PUBLIC_ENABLE_VIDEO_EXPORT=$NEXT_PUBLIC_ENABLE_VIDEO_EXPORT
-ENV NEXT_PUBLIC_ENABLE_PPTX_IMPORT=$NEXT_PUBLIC_ENABLE_PPTX_IMPORT
+ENV NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION=$NEXT_PUBLIC_VIDEO_EXPORT_CTA_DESTINATION
+ENV NEXT_PUBLIC_WORKBENCH_ENABLED=$NEXT_PUBLIC_WORKBENCH_ENABLED
+ENV NEXT_PUBLIC_PRO_WORKBENCH_ENABLED=$NEXT_PUBLIC_PRO_WORKBENCH_ENABLED
 
-COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/packages ./packages
-COPY . .
-COPY --from=deps /app/public/vendor ./public/vendor
+# Build packages in dependency order before app changes invalidate the cache.
+# Leave room for Rollup's minifier worker and native memory under a 1 GiB
+# container limit (#1526). V8 heap limits alone do not bound total memory.
+RUN NODE_OPTIONS="--max-old-space-size=768 --max-semi-space-size=4" pnpm --recursive --workspace-concurrency=1 run build
 
+# Keep locally generated package outputs from overwriting the compiled workspace.
+COPY --exclude=packages . .
 RUN pnpm build
 
+# The Runtime (`node runtime/run.mjs`) and the launcher of both, in the same tree.
+RUN node scripts/collect-runtime.mjs .next/standalone
+
+# pnpm installs the native packages for musl too; this image runs on glibc.
+RUN rm -rf .next/standalone/node_modules/.pnpm/*musl*
+
 # ---- Stage 4: Runner ----
-FROM node:22-alpine AS runner
+FROM node:24-trixie-slim AS runner
+
+ARG DEBIAN_MIRROR=""
 
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
+# Debian's default character set is ASCII.
+ENV LANG=C.UTF-8
 
-RUN apk add --no-cache libc6-compat cairo pango jpeg giflib librsvg
+# The slim image has neither the system's CA certificates nor ps and pkill.
+RUN if [ -n "$DEBIAN_MIRROR" ]; then \
+      cp /etc/apt/sources.list.d/debian.sources /tmp/debian.sources; \
+      sed -i "s|deb.debian.org|$DEBIAN_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
+    fi && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates procps && \
+    rm -rf /var/lib/apt/lists/* && \
+    if [ -n "$DEBIAN_MIRROR" ]; then \
+      mv /tmp/debian.sources /etc/apt/sources.list.d/debian.sources; \
+    fi
 
-RUN addgroup --system --gid 1001 nodejs && \
-    adduser --system --uid 1001 nextjs
+RUN groupadd --gid 1001 nodejs && \
+    useradd --uid 1001 --gid nodejs --create-home --shell /usr/sbin/nologin nextjs
 
 COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
+# The app persists classrooms, classroom media, and usage records under
+# ./data, which docker-compose.yml mounts as the openmaic-data named volume.
+# Nothing above creates the directory, so on first run Docker materializes
+# the mountpoint as root:root and every write from the unprivileged runtime
+# user fails with EACCES — classroom persistence silently stores nothing
+# (THU-MAIC/OpenMAIC#1438). Creating it here makes the empty-volume copy-up
+# inherit the runtime user's ownership.
+RUN mkdir -p /app/data && chown -R nextjs:nodejs /app/data
+
 USER nextjs
 
 EXPOSE 3000
 
-CMD ["node", "server.js"]
+# The web server and the Runtime, each in a process of its own.
+CMD ["node", "launcher/standalone.mjs"]

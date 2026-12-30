@@ -1,21 +1,52 @@
 'use client';
 
-import type { CSSProperties } from 'react';
+import { useRef, type CSSProperties, type ReactNode } from 'react';
 import type { PPTTextElement } from '@openmaic/dsl';
 import { useElementShadow } from '../shared/useElementShadow';
 import { ElementOutline } from '../shared/ElementOutline';
+import { preservesPlainTextLineBreaks } from '../../utils/richText';
+import { useInlineMath, useInnerHtml } from '../../utils/inlineMath';
+import { useOptionalSlideContext } from '../../context';
+import { hasTextInsets } from '../shared/hasTextInsets';
 
 export interface BaseTextElementProps {
   elementInfo: PPTTextElement;
   target?: string;
+  renderContent?: (element: PPTTextElement, defaultContent: ReactNode) => ReactNode;
+  /** Keep a recovered shape's label container sized for an absolute-positioned editor. */
+  fillHeight?: boolean;
 }
 
-export function BaseTextElement({ elementInfo, target }: BaseTextElementProps) {
+export function BaseTextElement({
+  elementInfo,
+  target,
+  renderContent,
+  fillHeight = false,
+}: BaseTextElementProps) {
   const { shadowStyle } = useElementShadow(elementInfo.shadow);
-
-  const vAlign = elementInfo.vAlign ?? 'top';
+  const proseRef = useRef<HTMLDivElement>(null);
+  const innerHtml = useInnerHtml(elementInfo.content);
+  useInlineMath(proseRef, elementInfo.content);
+  const contentHasTextInsets = hasTextInsets(elementInfo.content);
+  const usesClassroomSizing = useOptionalSlideContext()?.classroomSizing && !fillHeight;
+  // Imported text already supplies its horizontal insets. Keep the classroom's vertical spacing.
+  const padding = contentHasTextInsets ? (usesClassroomSizing ? '10px 0' : 0) : '10px';
+  const vAlign = usesClassroomSizing ? 'top' : (elementInfo.vAlign ?? 'top');
   const justifyContent =
     vAlign === 'middle' ? 'center' : vAlign === 'bottom' ? 'flex-end' : 'flex-start';
+  const defaultContent = (
+    <div
+      ref={proseRef}
+      data-inline-math-root=""
+      className="text ProseMirror-static"
+      style={{
+        position: 'relative',
+        pointerEvents: target === 'thumbnail' ? 'none' : undefined,
+        whiteSpace: preservesPlainTextLineBreaks(elementInfo.content) ? 'pre-line' : undefined,
+      }}
+      dangerouslySetInnerHTML={innerHtml}
+    />
+  );
 
   return (
     <div
@@ -46,8 +77,14 @@ export function BaseTextElement({ elementInfo, target }: BaseTextElementProps) {
           className="element-content slide-renderer-prose"
           style={{
             position: 'relative',
+            boxSizing: 'border-box',
+            padding,
+            overflowWrap: 'break-word',
             width: elementInfo.vertical ? 'auto' : '100%',
-            height: elementInfo.vertical ? '100%' : 'auto',
+            height: elementInfo.vertical || fillHeight ? '100%' : 'auto',
+            display: fillHeight ? 'flex' : undefined,
+            flexDirection: fillHeight ? 'column' : undefined,
+            justifyContent: fillHeight ? justifyContent : undefined,
             textShadow: shadowStyle,
             lineHeight: elementInfo.lineHeight,
             letterSpacing:
@@ -65,14 +102,7 @@ export function BaseTextElement({ elementInfo, target }: BaseTextElementProps) {
             height={elementInfo.height}
             outline={elementInfo.outline}
           />
-          <div
-            className="text ProseMirror-static"
-            style={{
-              position: 'relative',
-              pointerEvents: target === 'thumbnail' ? 'none' : undefined,
-            }}
-            dangerouslySetInnerHTML={{ __html: elementInfo.content }}
-          />
+          {renderContent?.(elementInfo, defaultContent) ?? defaultContent}
         </div>
       </div>
     </div>

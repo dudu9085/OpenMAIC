@@ -2,9 +2,17 @@ name: Storage PostgreSQL Contract
 
 on:
   push:
-    branches: [main]
+    branches: [main, integration/shared-sandbox]
   pull_request:
-    branches: [main, runtime-server-backend, feat/maic-editor-v0, feat/maic-editor-v1]
+    branches:
+      [
+        main,
+        runtime-server-backend,
+        feat/maic-editor-v0,
+        feat/maic-editor-v1,
+        integration/shared-sandbox,
+        integration/material-library,
+      ]
 
 concurrency:
   group: storage-pg-contract-${{ github.ref }}
@@ -13,7 +21,8 @@ concurrency:
 jobs:
   storage-pg-contract:
     name: Storage Contract (PostgreSQL 16)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
@@ -31,16 +40,9 @@ jobs:
       PG_CONTRACT_URL: postgresql://postgres:postgres@localhost:5432/openmaic
       STORAGE_PG_CONTRACT_REQUIRED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-workspace
 
       # Baseline, then the run, then the audit against that baseline. The
       # in-module STORAGE_PG_CONTRACT_REQUIRED guard only covers a missing
@@ -61,3 +63,150 @@ jobs:
             --outputFile.json="$STORAGE_VITEST_RESULTS"
           node scripts/assert-pg-contract-suites.mjs "$STORAGE_VITEST_RESULTS" \
             --baseline "$STORAGE_PG_BASELINE"
+
+      # App-domain PostgreSQL contracts, on the same server as the package
+      # suite above. Each vitest worker runs them in a database of its own,
+      # derived from PG_CONTRACT_URL (tests/pg-contract-database.ts): advisory
+      # locks are database-wide, so files running side by side in one database
+      # waited on each other's owner and bootstrap locks. Each file still works
+      # inside a schema or database of its own, or truncates only tables of its
+      # own, since files share their worker's database one after another; the
+      # asset ones provision `stage_meta`, whose foreign key to
+      # `document_stages` would break the package suite's non-cascading
+      # TRUNCATE in a shared database. This list is every app `*.pg.test.ts`
+      # except the local lifecycle suites above, tests/cli/cli-smoke.pg.test.ts and
+      # tests/server/runtime-forward/forwarding.pg.test.ts, which the CLI smoke
+      # job in ci.yml runs: a suite left off both skips everywhere, since no other job runs
+      # the app suites against a database.
+      - name: App-domain PostgreSQL contracts
+        # These suites create schemas and run races against a shared database
+        # service, so a test can take several seconds on a busy runner. The
+        # default 5 s test/hook timeout made unrelated PRs fail intermittently.
+        # Suites also open independent PG pools and may launch toolchains, so
+        # file-level fan-out stays bounded; in-suite lock/race contracts remain
+        # concurrent.
+        run: |
+          pnpm exec vitest run --maxWorkers=2 --testTimeout=30000 --hookTimeout=30000 \
+            tests/pbl/v3/runtime.pg.test.ts \
+            tests/chatgpt-plan/session.pg.test.ts \
+            tests/sandbox/checkpoint-schema.pg.test.ts \
+            tests/sandbox/checkpoint-storage.pg.test.ts \
+            tests/sandbox/settings.pg.test.ts \
+            tests/sandbox/store-lock.pg.test.ts \
+            tests/lib/whiteboard/runtime-store.pg.test.ts \
+            tests/persistence/document-asset-references.pg.test.ts \
+            tests/persistence/asset-reference-backfill.pg.test.ts \
+            tests/persistence/workbench-tool-asset-references.pg.test.ts \
+            tests/persistence/host-create-hooks.pg.test.ts \
+            tests/persistence/stage-meta-tenancy.pg.test.ts \
+            tests/persistence/schema-bootstrap-all.pg.test.ts \
+            tests/persistence/schema-bootstrap-concurrency.pg.test.ts \
+            tests/persistence/schema-migrations.pg.test.ts \
+            tests/persistence/owner-claims.pg.test.ts \
+            tests/persistence/owner-transaction.pg.test.ts \
+            tests/persistence/owner-assets-legacy-race.pg.test.ts \
+            tests/persistence/owner-materials.pg.test.ts \
+            tests/persistence/owner-material-extraction.pg.test.ts \
+            tests/persistence/owner-material-pool.pg.test.ts \
+            tests/persistence/material-library.pg.test.ts \
+            tests/persistence/runtime-schema-change.pg.test.ts \
+            tests/persistence/workspace-model-config.pg.test.ts \
+            tests/server/agents/owner-agents.pg.test.ts \
+            tests/persistence/runtime-tombstone-collision.pg.test.ts \
+            tests/server/guided-study/store.pg.test.ts \
+            tests/persistence/native-chat-log.pg.test.ts \
+            tests/server/native-chat/admission.pg.test.ts \
+            tests/server/native-chat/classroom-context.pg.test.ts \
+            tests/server/native-chat/classroom-host.pg.test.ts \
+            tests/server/native-chat/execution-access.pg.test.ts \
+            tests/server/native-chat/first-turn.pg.test.ts \
+            tests/server/native-chat/revealed-history.pg.test.ts \
+            tests/server/native-chat/turn-control.pg.test.ts \
+            tests/server/native-chat/whiteboard-publication.pg.test.ts \
+            tests/agent-runtime/concurrent-user-edits.pg.test.ts \
+            tests/agent-runtime/cluster-capacity.pg.test.ts \
+            tests/agent-runtime/conversation-title-recovery.pg.test.ts \
+            tests/agent-runtime/event-notify.pg.test.ts \
+            tests/agent-runtime/park-attempt-budget.pg.test.ts \
+            tests/agent-runtime/session-commands.pg.test.ts \
+            tests/agent-runtime/session-summary.pg.test.ts \
+            tests/agent-runtime/prior-run-record.pg.test.ts \
+            tests/agent-runtime/stage-copy-route.pg.test.ts \
+            tests/legacy-browser-import/import-routes.pg.test.ts \
+            tests/server/classroom-persistence.pg.test.ts \
+            tests/server/course-import.pg.test.ts \
+            tests/server/course-export.pg.test.ts \
+            tests/server/course-rename.pg.test.ts \
+            tests/server/generate-classroom-api.pg.test.ts \
+            tests/server/generation-runs.pg.test.ts \
+            tests/server/generation-run-hooks.pg.test.ts \
+            tests/kernel/server/agents.pg.test.ts \
+            tests/kernel/server/classroom-shutdown.pg.test.ts \
+            tests/kernel/server/course-add.pg.test.ts \
+            tests/kernel/server/course-edit.pg.test.ts \
+            tests/kernel/server/course-generation.pg.test.ts \
+            tests/kernel/server/courses.pg.test.ts \
+            tests/kernel/server/classroom-access.pg.test.ts \
+            tests/kernel/server/classroom-list.pg.test.ts \
+            tests/kernel/server/classroom-list-identity.pg.test.ts \
+            tests/kernel/server/classroom-read.pg.test.ts \
+            tests/kernel/server/classroom-whiteboard.pg.test.ts \
+            tests/kernel/server/classroom-write.pg.test.ts \
+            tests/kernel/server/classroom-write-errors.pg.test.ts \
+            tests/kernel/server/generations.pg.test.ts \
+            tests/kernel/server/materials.pg.test.ts \
+            tests/kernel/server/media-generations.pg.test.ts \
+            tests/kernel/server/model-settings.pg.test.ts \
+            tests/kernel/server/notifications.pg.test.ts \
+            tests/kernel/server/pbl-studies.pg.test.ts \
+            tests/kernel/server/pbl-workspace.pg.test.ts \
+            tests/kernel/server/plans.pg.test.ts \
+            tests/kernel/server/profile.pg.test.ts \
+            tests/kernel/server/quizzes.pg.test.ts \
+            tests/kernel/server/guided-studies.pg.test.ts \
+            tests/kernel/server/session-run-wrapping.pg.test.ts \
+            tests/kernel/server/session-turn-admission.pg.test.ts \
+            tests/kernel/server/sessions.pg.test.ts \
+            tests/kernel/server/skills.pg.test.ts \
+            tests/kernel/server/speech.pg.test.ts \
+            tests/kernel/server/upload-admission.pg.test.ts \
+            tests/server/render-queue.pg.test.ts \
+            tests/server/material-extraction.pg.test.ts \
+            tests/server/materials/uploads.pg.test.ts \
+            tests/server/legacy-classroom-import.pg.test.ts \
+            tests/persistence/exclusive-create-invariant.pg.test.ts \
+            tests/course-saving/scenarios.pg.test.ts \
+            tests/course-saving/two-writers.pg.test.ts \
+            tests/course-saving/unseen-pages.pg.test.ts
+
+  # Run in parallel so real Next starts do not consume the storage job's timeout.
+  local-postgres:
+    name: Local PostgreSQL lifecycle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-workspace
+
+      # Start only disposable clusters with the runner's PostgreSQL binaries.
+      # Fail on a missing binary, an uncollected suite or even one skipped case.
+      - name: Local PostgreSQL lifecycle
+        env:
+          PG_CONTRACT_URL: ''
+          OPENMAIC_TEST_PG_BIN: /usr/lib/postgresql/16/bin
+        run: |
+          "$OPENMAIC_TEST_PG_BIN/postgres" -V
+          report="$RUNNER_TEMP/instance.json"
+          pnpm exec vitest run --maxWorkers=2 tests/launcher/instance.pg.test.ts \
+            tests/launcher/migration.pg.test.ts tests/launcher/supervisor.pg.test.ts tests/launcher/selection.pg.test.ts \
+            tests/launcher/checkpoints.pg.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$report"
+          node - "$report" <<'NODE'
+          const { testResults } = require(process.argv[2]);
+          for (const name of ['instance', 'migration', 'supervisor', 'selection', 'checkpoints']) {
+            const suite = testResults.find(t => t.name.endsWith('/launcher/' + name + '.pg.test.ts'));
+            if (!suite?.assertionResults.length || suite.assertionResults.some(t => t.status !== 'passed')) {
+              throw new Error('Missing or skipped PostgreSQL lifecycle tests in ' + name);
+            }
+          }
+          NODE

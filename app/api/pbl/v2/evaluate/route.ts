@@ -25,6 +25,7 @@
  * near-identical handlers. The trade-off is a runtime switch on a
  * string, which is cheap and obvious.
  */
+import { modelAuthorizationResponse } from '@/lib/server/api-response';
 
 import type { NextRequest } from 'next/server';
 
@@ -39,8 +40,8 @@ import {
   runTaskEvaluation,
 } from '@/lib/pbl/v2/agents/evaluator';
 import type { PBLProjectV2 } from '@/lib/pbl/v2/types';
-
-export const maxDuration = 300;
+import { connectionsOf } from '@/lib/server/connection-text';
+import { withRequestServiceCaller } from '@/lib/server/service-calls/request';
 
 const log = createLogger('PBL v2 Evaluate API');
 
@@ -54,7 +55,11 @@ interface EvaluateRequest {
   recentChatSummary?: string;
 }
 
-export async function POST(req: NextRequest) {
+export function POST(req: NextRequest) {
+  return withRequestServiceCaller(req, () => handle(req));
+}
+
+async function handle(req: NextRequest): Promise<Response> {
   let body: EvaluateRequest;
   try {
     body = (await req.json()) as EvaluateRequest;
@@ -81,8 +86,10 @@ export async function POST(req: NextRequest) {
 
   let resolved;
   try {
-    resolved = await resolveModelFromRequest(req, body, 'pbl-v2-runtime:evaluate');
+    resolved = await resolveModelFromRequest(req, 'pbl-v2-runtime:evaluate');
   } catch (err) {
+    const authorization = modelAuthorizationResponse(err);
+    if (authorization) return authorization;
     log.error('Model resolution failed:', err);
     return apiError('INVALID_REQUEST', 400, err instanceof Error ? err.message : String(err));
   }
@@ -101,7 +108,7 @@ export async function POST(req: NextRequest) {
         hasVision,
         signal: req.signal,
       }),
-      { signal: req.signal },
+      { signal: req.signal, connections: connectionsOf(resolved) },
     );
   }
   if (body.kind === 'milestone') {
@@ -114,7 +121,7 @@ export async function POST(req: NextRequest) {
         recentChatSummary: body.recentChatSummary,
         signal: req.signal,
       }),
-      { signal: req.signal },
+      { signal: req.signal, connections: connectionsOf(resolved) },
     );
   }
   // final
@@ -126,6 +133,6 @@ export async function POST(req: NextRequest) {
       recentChatSummary: body.recentChatSummary,
       signal: req.signal,
     }),
-    { signal: req.signal },
+    { signal: req.signal, connections: connectionsOf(resolved) },
   );
 }

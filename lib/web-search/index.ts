@@ -1,12 +1,9 @@
-import { searchWithBaidu } from './baidu';
-import { searchWithBocha } from './bocha';
-import { searchWithBrave } from './brave';
-import { searchWithDoubao } from './doubao';
-import { searchWithMiniMax } from './minimax';
-import { searchWithSearxng } from './searxng';
-import { searchWithTavily } from './tavily';
+import 'server-only';
+
 import type { WebSearchResult } from '@/lib/types/web-search';
-import type { BaiduSubSources, WebSearchProviderId } from './types';
+import { getWebSearchAdapter } from './registry';
+import type { WebSearchProviderId } from './types';
+import { runServiceCall } from '@/lib/server/service-calls/scope';
 
 export { formatSearchResultsAsContext } from './format';
 
@@ -16,28 +13,22 @@ export async function searchWeb(params: {
   apiKey?: string;
   maxResults?: number;
   baseUrl?: string;
-  baiduSubSources?: BaiduSubSources;
+  claudeModelId?: string;
+  signal?: AbortSignal;
 }): Promise<WebSearchResult> {
-  const { providerId, query, apiKey = '', maxResults, baseUrl, baiduSubSources } = params;
-
-  switch (providerId) {
-    case 'baidu':
-      return searchWithBaidu({ query, apiKey, maxResults, baseUrl, subSources: baiduSubSources });
-    case 'bocha':
-      return searchWithBocha({ query, apiKey, maxResults, baseUrl });
-    case 'brave':
-      return searchWithBrave({ query, apiKey: apiKey || undefined, maxResults, baseUrl });
-    case 'doubao':
-      return searchWithDoubao({ query, apiKey, maxResults, baseUrl });
-    case 'minimax':
-      return searchWithMiniMax({ query, apiKey, maxResults, baseUrl });
-    case 'searxng':
-      return searchWithSearxng({ query, maxResults, baseUrl });
-    case 'tavily':
-      return searchWithTavily({ query, apiKey, maxResults, baseUrl });
-    default: {
-      const exhaustive: never = providerId;
-      throw new Error(`Unsupported web search provider: ${exhaustive}`);
-    }
+  const adapter = getWebSearchAdapter(params.providerId);
+  if (!adapter) {
+    throw new Error(`Unsupported web search provider: ${params.providerId}`);
   }
+
+  return runServiceCall({ kind: 'web-search', purpose: 'search' }, () =>
+    adapter({
+      query: params.query,
+      apiKey: params.apiKey ?? '',
+      maxResults: params.maxResults,
+      baseUrl: params.baseUrl,
+      modelId: params.claudeModelId,
+      ...(params.signal ? { signal: params.signal } : {}),
+    }),
+  );
 }

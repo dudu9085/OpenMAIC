@@ -14,13 +14,58 @@ import { Config } from '@alicloud/openapi-client';
 import { RuntimeOptions } from '@alicloud/tea-util';
 import { createLogger } from '@/lib/logger';
 import { ALIDOCMIND_DEFAULT_BASE } from '@/lib/pdf/constants';
+import { MaterialExtractionError } from '@/lib/server/material-extraction/errors';
+import { serviceSdkCall } from '@/lib/server/service-calls/fetch';
+import { isServiceCallHostError } from '@/lib/server/service-calls/refusal';
 
 const log = createLogger('AliDocMind');
+
+/** One call of the SDK, which signs and sends it itself, past the host's service call hook. */
+function sdkCall<T extends { body?: unknown }>(
+  { endpoint }: AliDocMindCredentials,
+  action: string,
+  call: () => Promise<T>,
+): Promise<T> {
+  return serviceSdkCall(`https://${endpoint}/?Action=${action}`, call, ({ body }) => body);
+}
 
 const POLL_INTERVAL_MS = 3_000;
 const POLL_MAX_MS = 15 * 60 * 1_000;
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/** The codes for a key AliDocMind does not accept and an account it no longer serves. */
+const CREDENTIAL_CODES = /accesskey|signature|permission|forbidden|unauthori|arrear|quota/i;
+
+/** `error` with the reason an administrator can act on, when `code` names one. */
+function withReason(error: Error, code: unknown): Error {
+  if (!CREDENTIAL_CODES.test(String(code ?? ''))) return error;
+  return new MaterialExtractionError(error.message, false, {
+    cause: error,
+    reasonCode: 'service_credentials',
+  });
+}
+
+// Fixed verification messages: SDK and service error text stays in the log.
+const PROBE_REJECTED_MESSAGE =
+  'AliDocMind rejected the request, please check that the AccessKey has DocMind permission';
+const PROBE_FAILED_MESSAGE =
+  'Could not verify with AliDocMind, please check the AccessKey ID/Secret and endpoint';
 
 export interface AliDocMindCredentials {
   accessKeyId: string;
@@ -36,6 +81,8 @@ export interface AliDocMindCredentials {
 }
 
 export interface AliDocMindSubmitOptions {
+  /** Stops polling (and fails) once the caller stops waiting; a submitted job is left to expire. */
+  signal?: AbortSignal;
   buffer: Buffer;
   fileName: string;
   /** Extension without dot, e.g. 'pdf', 'mp4'. If omitted, inferred from fileName. */
@@ -127,19 +174,32 @@ export async function parseWithAliDocMindClient(
     connectTimeout: 30_000,
     readTimeout: 5 * 60_000,
   });
+  options.signal?.throwIfAborted();
   log.info(`Submitting ${options.fileName} (${options.buffer.byteLength} bytes)`);
-  const submitRes = await client.submitDocParserJobAdvance(request, runtime);
+  const submitRes = await sdkCall(resolved, 'SubmitDocParserJob', () =>
+    client.submitDocParserJobAdvance(request, runtime),
+  ).catch((error: Error & { code?: unknown }) => {
+    if (isServiceCallHostError(error)) throw error;
+    throw withReason(error, error?.code);
+  });
+  // The SDK cannot abort a call: a caller that stopped waiting meanwhile gets
+  // no further request (the submitted job expires on its own).
+  options.signal?.throwIfAborted();
   const jobId = submitRes.body?.data?.id;
   if (!jobId) {
-    throw new Error(`AliDocMind submit returned no job id: ${JSON.stringify(submitRes.body)}`);
+    throw withReason(
+      new Error(`AliDocMind submit returned no job id: ${JSON.stringify(submitRes.body)}`),
+      submitRes.body?.code,
+    );
   }
   log.info(`Job ${jobId} submitted, polling…`);
 
   const deadline = Date.now() + POLL_MAX_MS;
   let lastStatus = '';
   while (Date.now() < deadline) {
-    const statusRes = await client.queryDocParserStatus(
-      new $Docmind.QueryDocParserStatusRequest({ id: jobId }),
+    options.signal?.throwIfAborted();
+    const statusRes = await sdkCall(resolved, 'QueryDocParserStatus', () =>
+      client.queryDocParserStatus(new $Docmind.QueryDocParserStatusRequest({ id: jobId })),
     );
     // A body-level error (NoPermission, throttling, expired job, …) carries a
     // non-benign code and often no status — surface it now instead of polling
@@ -151,8 +211,11 @@ export async function parseWithAliDocMindClient(
       const lower = String(code).toLowerCase();
       const benign = lower === '200' || lower === 'success';
       if (!benign) {
-        throw new Error(
-          `AliDocMind status query failed (code ${code}): ${statusRes.body?.message ?? 'unknown'}`,
+        throw withReason(
+          new Error(
+            `AliDocMind status query failed (code ${code}): ${statusRes.body?.message ?? 'unknown'}`,
+          ),
+          code,
         );
       }
     }
@@ -166,7 +229,7 @@ export async function parseWithAliDocMindClient(
       throw new Error(`AliDocMind job ${jobId} failed: ${statusRes.body?.message ?? 'unknown'}`);
     }
     if (status === 'success') {
-      const result = await fetchResult(client, jobId);
+      const result = await fetchResult(client, resolved, jobId, options.signal);
       return {
         jobId,
         data: result,
@@ -177,12 +240,21 @@ export async function parseWithAliDocMindClient(
         tokens: data?.tokens,
       };
     }
-    await sleep(POLL_INTERVAL_MS);
+    await sleep(POLL_INTERVAL_MS, options.signal);
   }
   throw new Error(`AliDocMind job ${jobId} timed out after ${POLL_MAX_MS / 1000}s`);
 }
 
-async function fetchResult(client: Client, jobId: string): Promise<Record<string, unknown>> {
+/**
+ * Every page of a finished job's result. The SDK takes no abort signal, so a
+ * request in flight runs to its own timeout; `signal` stops the next one.
+ */
+async function fetchResult(
+  client: Client,
+  creds: AliDocMindCredentials,
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
   const STEP = 100;
   const merged: {
     layouts?: unknown[];
@@ -193,12 +265,15 @@ async function fetchResult(client: Client, jobId: string): Promise<Record<string
   let layoutNum = 0;
 
   while (true) {
-    const res = await client.getDocParserResult(
-      new $Docmind.GetDocParserResultRequest({
-        id: jobId,
-        layoutNum,
-        layoutStepSize: STEP,
-      }),
+    signal?.throwIfAborted();
+    const res = await sdkCall(creds, 'GetDocParserResult', () =>
+      client.getDocParserResult(
+        new $Docmind.GetDocParserResultRequest({
+          id: jobId,
+          layoutNum,
+          layoutStepSize: STEP,
+        }),
+      ),
     );
 
     // Surface a real API error instead of silently returning empty text.
@@ -268,8 +343,10 @@ export async function verifyAliDocMindCredentials(
   const resolved = resolveCredentials(creds);
   const client = createClient(resolved);
   try {
-    const res = await client.queryDocParserStatus(
-      new $Docmind.QueryDocParserStatusRequest({ id: 'verify-connection-probe' }),
+    const res = await sdkCall(resolved, 'QueryDocParserStatus', () =>
+      client.queryDocParserStatus(
+        new $Docmind.QueryDocParserStatusRequest({ id: 'verify-connection-probe' }),
+      ),
     );
     // No throw = authenticated, but the body may still carry a permission or
     // business error. Only an explicit positive signal proves DocMind is usable
@@ -287,10 +364,11 @@ export async function verifyAliDocMindCredentials(
     if (isProbeOk) {
       return { ok: true };
     }
+    log.warn(`Credential probe rejected [code=${codeStr || 'empty'}]: ${res.body?.message ?? ''}`);
     return {
       ok: false,
       error: codeStr
-        ? `${codeStr}: ${res.body?.message ?? 'AliDocMind rejected the request'}`
+        ? PROBE_REJECTED_MESSAGE
         : 'AliDocMind returned an unrecognized response (empty status code)',
     };
   } catch (err) {
@@ -310,6 +388,9 @@ export async function verifyAliDocMindCredentials(
     if (isBizNotFound) {
       return { ok: true };
     }
-    return { ok: false, error: code ? `${code}: ${msg}` : msg };
+    // The SDK error (service code, transport errno, TLS or timeout detail) is
+    // logged only; the caller gets one fixed message.
+    log.warn(`Credential probe failed [code=${code || 'none'}]: ${msg}`);
+    return { ok: false, error: PROBE_FAILED_MESSAGE };
   }
 }

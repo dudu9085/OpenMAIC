@@ -74,16 +74,15 @@ describe('buildModelsUrlCandidates', () => {
 
 describe('fetchModels', () => {
   it('returns a sorted model list from a successful response without following redirects', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: vi.fn().mockResolvedValue({
-        data: [{ id: 'z-model', owned_by: 'provider' }, { id: 'a-model' }],
-      }),
-    } as unknown as Response);
-    vi.stubGlobal('fetch', fetchMock);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json({ data: [{ id: 'z-model', owned_by: 'provider' }, { id: 'a-model' }] }),
+      );
 
-    await expect(fetchModels('https://api.example.com', 'test-key')).resolves.toEqual([
+    await expect(
+      fetchModels('https://api.example.com', 'test-key', { fetchImpl: fetchMock as never }),
+    ).resolves.toEqual([
       { id: 'a-model', ownedBy: undefined },
       { id: 'z-model', ownedBy: 'provider' },
     ]);
@@ -108,12 +107,10 @@ describe('fetchModels', () => {
         text,
         json,
       } as unknown as Response);
-      vi.stubGlobal('fetch', fetchMock);
 
-      const error = await fetchModels(
-        'https://gateway.example.com/api/anthropic',
-        'test-key',
-      ).catch((caught: unknown) => caught);
+      const error = await fetchModels('https://gateway.example.com/api/anthropic', 'test-key', {
+        fetchImpl: fetchMock as never,
+      }).catch((caught: unknown) => caught);
 
       expect(error).toBeInstanceOf(ModelFetchError);
       expect(error).toMatchObject({ status });
@@ -134,15 +131,12 @@ describe('fetchModels', () => {
       const fetchMock = vi
         .fn()
         .mockResolvedValueOnce({ ok: false, status, text: firstText } as unknown as Response)
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          json: vi.fn().mockResolvedValue({ data: [{ id: 'fallback-model' }] }),
-        } as unknown as Response);
-      vi.stubGlobal('fetch', fetchMock);
+        .mockResolvedValueOnce(Response.json({ data: [{ id: 'fallback-model' }] }));
 
       await expect(
-        fetchModels('https://gateway.example.com/api/anthropic', 'test-key'),
+        fetchModels('https://gateway.example.com/api/anthropic', 'test-key', {
+          fetchImpl: fetchMock as never,
+        }),
       ).resolves.toEqual([{ id: 'fallback-model', ownedBy: undefined }]);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -160,22 +154,25 @@ describe('fetchModels', () => {
     },
   );
 
-  it.each([401, 403])('keeps upstream %i terminal and preserves its status', async (status) => {
-    const text = vi.fn().mockResolvedValue('invalid key');
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: false,
-      status,
-      text,
-    } as unknown as Response);
-    vi.stubGlobal('fetch', fetchMock);
+  it.each([401, 403])(
+    'keeps upstream %i terminal, preserves its status and skips the body',
+    async (status) => {
+      const text = vi.fn().mockResolvedValue('invalid key');
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: false,
+        status,
+        text,
+      } as unknown as Response);
 
-    const error = await fetchModels('https://api.example.com', 'bad-key').catch(
-      (caught: unknown) => caught,
-    );
+      const error = await fetchModels('https://api.example.com', 'bad-key', {
+        fetchImpl: fetchMock as never,
+      }).catch((caught: unknown) => caught);
 
-    expect(error).toBeInstanceOf(ModelFetchError);
-    expect(error).toMatchObject({ status });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(text).toHaveBeenCalledTimes(1);
-  });
+      expect(error).toBeInstanceOf(ModelFetchError);
+      expect(error).toMatchObject({ status });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // The error body is never read, so it cannot reach the caller.
+      expect(text).not.toHaveBeenCalled();
+    },
+  );
 });

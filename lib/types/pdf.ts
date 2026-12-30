@@ -35,12 +35,29 @@ export interface ParsedPdfContent {
     position?: { x: number; y: number; width: number; height: number };
   }>;
 
+  /**
+   * Non-fatal issues the parser reported (a failed region, a page it had to
+   * turn): the text is still usable, but the caller should know it is partial.
+   */
+  diagnostics?: Array<{
+    severity: 'info' | 'warning' | 'error';
+    message: string;
+  }>;
+
   /** Metadata about the PDF */
   metadata?: {
     fileName?: string;
     fileSize?: number;
     pageCount: number;
     parser?: string; // 'unpdf' | 'mineru'
+    /**
+     * How `text` is encoded. Markdown output carries tables and formulas
+     * inline, so the compatibility adapter types its block as `markdown`
+     * without matching provider ids.
+     */
+    textFormat?: 'text' | 'markdown';
+    /** The images are the WebP files a material keeps, prepared by the parser. */
+    derivedImages?: boolean;
     processingTime?: number;
     taskId?: string; // MinerU task ID
     /** Image ID to base64 URL mapping (used in generation pipeline) */
@@ -53,6 +70,18 @@ export interface ParsedPdfContent {
       description?: string;
       width?: number;
       height?: number;
+      /**
+       * Pool asset id of the image bytes. Present only on cache-rebuilt
+       * results in asset-id mode (RFC #1153 part 2 C): a server-backed cache
+       * hit names the image's pool asset instead of materializing its bytes.
+       */
+      assetId?: string;
+      /**
+       * The path the provider's own text uses for this image, when it has
+       * one (MinerU's markdown names images by their file, `images/<file>`),
+       * so the text's references can be matched to the image.
+       */
+      path?: string;
     }>;
     [key: string]: unknown;
   };

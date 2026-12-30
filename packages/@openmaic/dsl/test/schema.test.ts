@@ -19,6 +19,7 @@ type GeneratedSchema = {
     {
       type?: string;
       properties?: Record<string, Record<string, unknown>>;
+      additionalProperties?: unknown;
     }
   >;
 };
@@ -68,8 +69,18 @@ describe('generated JSON Schema — Stage', () => {
     const voiced = {
       ...agent,
       id: 'gen-2',
-      voiceConfig: { providerId: 'tts', voiceId: 'v1' },
+      voiceConfig: { providerId: 'tts', modelId: 'model-1', voiceId: 'v1' },
       voiceDesign: { identity: 'adult narrator', texture: 'low', delivery: 'calm' },
+    };
+    const gendered = {
+      ...agent,
+      id: 'gen-3',
+      voiceDesign: {
+        identity: '年轻女性学生',
+        texture: '清亮',
+        delivery: '轻快',
+        gender: 'female' as const,
+      },
     };
     expect(
       v({
@@ -77,7 +88,7 @@ describe('generated JSON Schema — Stage', () => {
         name: 'n',
         createdAt: 1,
         updatedAt: 2,
-        generatedAgentConfigs: [agent, voiced],
+        generatedAgentConfigs: [agent, voiced, gendered],
       }),
     ).toBe(true);
   });
@@ -112,14 +123,168 @@ describe('generated JSON Schema — SerializedScene', () => {
       },
     },
   };
+  const legacyPBLScene = {
+    id: 'legacy-pbl',
+    stageId: 'st',
+    type: 'pbl',
+    title: 'Legacy project',
+    order: 1,
+    content: {
+      type: 'pbl',
+      projectConfig: {
+        projectInfo: {
+          title: 'Neighborhood garden',
+          description: 'Plan a shared garden for the neighborhood.',
+        },
+        agents: [{ id: 'mentor-1', name: 'Mentor', role: 'mentor' }],
+        issueboard: {
+          issues: [{ id: 'issue-1', title: 'Choose the site', description: 'Compare options.' }],
+        },
+        chat: {
+          messages: [{ id: 'message-1', role: 'assistant', content: 'Let us compare sites.' }],
+        },
+      },
+    },
+  };
+  const plannerPBLScene = {
+    id: 'planner-pbl',
+    stageId: 'st',
+    type: 'pbl',
+    title: 'Planner project',
+    order: 2,
+    content: {
+      type: 'pbl',
+      projectV2: {
+        uiPhase: 'hero',
+        title: 'Build a weather station',
+        description: 'Create and explain a simple weather station.',
+        learningObjective: 'Interpret sensor readings and communicate uncertainty.',
+        gains: ['Read sensors', 'Explain observations'],
+        tags: ['science', 'sensors'],
+        language: 'en-US',
+        proficiency: 'beginner',
+        status: 'active',
+        roles: [
+          {
+            id: 'instructor',
+            type: 'instructor',
+            name: 'Instructor',
+            description: 'Guides the project.',
+          },
+        ],
+        milestones: [
+          {
+            id: 'milestone-1',
+            title: 'Assemble the station',
+            status: 'active',
+            order: 0,
+            microtasks: [
+              {
+                id: 'task-1',
+                title: 'Connect the sensor',
+                status: 'todo',
+                assignee: 'user',
+                hints: ['Check the pin labels.'],
+                order: 0,
+              },
+            ],
+            documents: [
+              {
+                id: 'doc-1',
+                title: 'Wiring guide',
+                content: '# Sensor wiring',
+                docType: 'markdown',
+              },
+            ],
+          },
+        ],
+        submissions: [],
+        evaluations: [],
+        threads: [{ agentId: 'instructor', messages: [] }],
+        engagementEvents: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    },
+  };
+  const interactiveScene = {
+    id: 'interactive-scene',
+    stageId: 'st',
+    type: 'interactive',
+    title: 'Simulation',
+    order: 3,
+    content: {
+      type: 'interactive',
+      html: '<!doctype html><div id="simulation"></div>',
+      widgetType: 'simulation',
+      widgetConfig: {
+        type: 'simulation',
+        concept: 'projectile motion',
+        variables: [{ name: 'velocity', initialValue: 12 }],
+        controls: { reset: true, pause: true },
+      },
+    },
+  };
   it('accepts a well-formed slide scene', () => {
     expect(v(slideScene)).toBe(true);
   });
   it('rejects a scene missing required fields', () => {
     expect(v({ id: 'sc' })).toBe(false);
   });
-  it('rejects content that is not a contract content kind (slide/quiz)', () => {
-    expect(v({ ...slideScene, content: { type: 'pbl' } })).toBe(false);
+  it('accepts a realistic legacy PBL scene with opaque v1 projectConfig', () => {
+    expect(v(legacyPBLScene), JSON.stringify(v.errors)).toBe(true);
+  });
+  it('accepts a planner-produced v2 project with the full seeded skeleton', () => {
+    expect(v(plannerPBLScene), JSON.stringify(v.errors)).toBe(true);
+  });
+  it('accepts realistic app-owned widget config fields but rejects an unknown widget type', () => {
+    expect(v(interactiveScene), JSON.stringify(v.errors)).toBe(true);
+    expect(
+      v({
+        ...interactiveScene,
+        content: {
+          ...interactiveScene.content,
+          widgetConfig: { ...interactiveScene.content.widgetConfig, type: 'bogus' },
+        },
+      }),
+    ).toBe(false);
+    const { type: _type, ...configWithoutType } = interactiveScene.content.widgetConfig;
+    expect(
+      v({
+        ...interactiveScene,
+        content: { ...interactiveScene.content, widgetConfig: configWithoutType },
+      }),
+    ).toBe(false);
+  });
+  it('keeps the widget config and historical PBL runtime-overlay surfaces open', () => {
+    const definitions = (schemas.SerializedScene as GeneratedSchema).definitions;
+    expect(definitions.WidgetConfigBase.additionalProperties).not.toBe(false);
+    for (const name of ['PBLProject', 'PBLMilestone', 'PBLMicrotask', 'PBLThreadSeat']) {
+      expect(definitions[name].additionalProperties, name).not.toBe(false);
+    }
+
+    const project = plannerPBLScene.content.projectV2;
+    const sceneWithRuntimeOverlay = {
+      ...plannerPBLScene,
+      content: {
+        ...plannerPBLScene.content,
+        projectV2: {
+          ...project,
+          runtimeEvents: [],
+          milestones: project.milestones.map((milestone) => ({
+            ...milestone,
+            microtasks: milestone.microtasks.map((microtask) => ({
+              ...microtask,
+              engagement: { learnerTurnCount: 2 },
+            })),
+          })),
+        },
+      },
+    };
+    expect(v(sceneWithRuntimeOverlay), JSON.stringify(v.errors)).toBe(true);
+  });
+  it('rejects a cross-kind slide/PBL content mismatch', () => {
+    expect(v({ ...slideScene, content: legacyPBLScene.content })).toBe(false);
   });
   it('rejects a scene whose type disagrees with its content (type<->content bound)', () => {
     expect(v({ ...slideScene, type: 'quiz' })).toBe(false);
@@ -186,4 +351,71 @@ describe('validateAction variant fields stay in lockstep with the Action schema'
       }
     });
   }
+});
+
+it('limits sizing metadata to text and shape labels in the generated element schemas', () => {
+  const definitions = (schemas.SerializedScene as GeneratedSchema).definitions;
+  const text = definitions.PPTTextElement.properties!;
+  expect(text.autoHeight).toMatchObject({ const: true });
+  expect(text.textOverflow).toEqual(
+    expect.objectContaining({ $ref: '#/definitions/TextOverflow' }),
+  );
+  expect(definitions.PPTShapeElement.properties).not.toHaveProperty('autoHeight');
+  expect(definitions.PPTTableElement.properties).not.toHaveProperty('textOverflow');
+  const check = new Ajv({ strict: false }).compile(definitions.TextOverflow);
+  const zero = { key: 'v1:' + '0'.repeat(64), left: 0, top: 0, right: 0, bottom: 0 };
+  expect(check(zero)).toBe(true);
+  expect(check({ ...zero, key: 'wrong' })).toBe(false);
+  expect(check({ ...zero, left: -1 })).toBe(false);
+});
+
+it('agrees with runtime sizing rules on structurally complete text and shape fixtures', async () => {
+  const { validateScene } = await import('@openmaic/dsl');
+  const definitions = (schemas.SerializedScene as GeneratedSchema).definitions;
+  const compile = (name: string) =>
+    new Ajv({ strict: false, strictNumbers: true }).compile({
+      definitions,
+      $ref: '#/definitions/' + name,
+    });
+  const textCheck = compile('PPTTextElement'),
+    shapeCheck = compile('PPTShapeElement');
+  const frame = { id: 't', left: 0, top: 0, width: 200, height: 182, rotate: 0 };
+  const label = { content: 'hello', defaultColor: '#000', defaultFontName: 'Arial' };
+  const text = { ...frame, type: 'text', ...label };
+  const shape = {
+    ...frame,
+    type: 'shape',
+    viewBox: [100, 100],
+    path: 'M0 0L100 100Z',
+    fill: '#000',
+    fixedRatio: false,
+  };
+  const zero = { key: 'v1:' + 'a'.repeat(64), left: 0, top: 0, right: 0, bottom: 0 };
+  const check = (element: typeof frame & { type: string }, expected: boolean) => {
+    const schema = element.type === 'text' ? textCheck : shapeCheck;
+    const runtime = validateScene({
+      id: 's',
+      stageId: 'c',
+      order: 1,
+      title: 'slide',
+      type: 'slide',
+      content: { type: 'slide', canvas: { elements: [element] } },
+    });
+    expect(schema(element), JSON.stringify(schema.errors)).toBe(expected);
+    expect(runtime.valid, JSON.stringify(runtime)).toBe(expected);
+  };
+  check(text, true);
+  check({ ...text, ...{ autoHeight: true, textOverflow: zero } }, true);
+  for (const changes of [
+    { rotate: 45 },
+    { vertical: true },
+    { groupId: 'g' },
+    { autoHeight: false },
+  ])
+    check({ ...text, ...{ autoHeight: true, ...changes } }, false);
+  for (const changes of [{ key: 'bad' }, { top: -1 }, { bottom: NaN }, { left: Infinity }])
+    check({ ...text, ...{ textOverflow: { ...zero, ...changes } } }, false);
+  for (const extra of [{}, { text: {} }, { text: { ...label, content: ' ', align: 'middle' } }])
+    check({ ...shape, ...{ textOverflow: zero, ...extra } }, false);
+  check({ ...shape, ...{ textOverflow: zero, text: { ...label, align: 'middle' } } }, true);
 });

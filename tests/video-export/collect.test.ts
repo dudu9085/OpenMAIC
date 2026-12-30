@@ -1,112 +1,63 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-
-/**
- * Mock the renderer snapshot so the frame path is testable in plain Node (the
- * real `@openmaic/renderer/snapshot` needs a build + DOM). `slideToPng` records
- * the slide it was handed so tests can assert which media the frame captured.
- */
-const capturedSlides: Array<{ elements: Array<Record<string, unknown>> }> = [];
-vi.mock('@openmaic/renderer/snapshot', () => ({
-  slideToPng: vi.fn(async (slide: { elements: Array<Record<string, unknown>> }) => {
-    capturedSlides.push(structuredClone(slide));
-    return new Blob(['png'], { type: 'image/png' });
-  }),
-}));
-
-import { collectVideoAssets } from '@/lib/video-export-app/collect';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { slideToPng } from '@openmaic/renderer/snapshot';
+import { collectVideoAssets } from '@/lib/video-export-app/asset-collector';
+import { openBytes } from '../import/_package';
+import { videoPackage } from '@/lib/server/course-export/video';
+import type { ExportContext } from '@/lib/server/course-export/runner';
+import {
+  sourceDeps,
+  type VideoSource,
+  type VideoTimelineRecords,
+} from '@/lib/video-export-app/source';
 import type { VideoTimeline } from '@/lib/video-export';
-import type { VideoTimelineRecords } from '@/lib/video-export-app/timeline-deps';
 import type { Scene } from '@/lib/types/stage';
-import type { AudioFileRecord, MediaFileRecord } from '@/lib/utils/database';
 
-/** Minimal IR carrying only an asset plan — collectVideoAssets reads `ir.assets.entries`. */
-function irWith(entries: VideoTimeline['assets']['entries']): VideoTimeline {
-  return { assets: { entries } } as unknown as VideoTimeline;
-}
-
-function audioRecord(over: Partial<AudioFileRecord>): AudioFileRecord {
-  return {
-    id: 'aud-1',
-    blob: new Blob([], { type: 'audio/mpeg' }),
-    format: 'mp3',
-    createdAt: 0,
-    ...over,
-  };
-}
-
-function videoRecord(over: Partial<MediaFileRecord>): MediaFileRecord {
-  return {
-    id: 'stage:el-1',
-    stageId: 'stage',
-    type: 'video',
-    blob: new Blob([], { type: 'video/mp4' }),
-    mimeType: 'video/mp4',
-    size: 0,
-    prompt: '',
-    params: '',
-    createdAt: 0,
-    ...over,
-  };
-}
-
-function imageRecord(over: Partial<MediaFileRecord>): MediaFileRecord {
-  return {
-    id: 'stage:img-1',
-    stageId: 'stage',
-    type: 'image',
-    blob: new Blob([], { type: 'image/png' }),
-    mimeType: 'image/png',
-    size: 0,
-    prompt: '',
-    params: '',
-    createdAt: 0,
-    ...over,
-  };
-}
-
-function records(over: Partial<VideoTimelineRecords> = {}): VideoTimelineRecords {
-  return {
-    audioById: new Map(),
-    mediaByElementId: new Map(),
-    videoDurationMsByElementId: new Map(),
-    ...over,
-  };
-}
-
-/** A slide scene whose single element points at a generated-media placeholder. */
-function slideScene(element: Record<string, unknown>): Scene {
-  return {
-    id: 's1',
-    content: { type: 'slide', canvas: { elements: [element] } },
-  } as unknown as Scene;
-}
-
-let objectUrlSeq = 0;
-const revoked: string[] = [];
-
+vi.mock('@openmaic/renderer/snapshot', () => ({
+  slideToPng: vi.fn(async () => new Blob(['png'])),
+}));
+const frame = { assetId: 'frame:s1', kind: 'frame', path: 'frames/s1.png', present: true } as const;
+let records: VideoTimelineRecords;
+const urls: Blob[] = [];
+beforeEach(() => {
+  records = { audio: new Map(), media: new Map(), videos: new Map(), html: new Map() };
+  urls.length = 0;
+  vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => 'blob:' + urls.push(blob as Blob));
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+});
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  capturedSlides.length = 0;
-  revoked.length = 0;
-  objectUrlSeq = 0;
+  vi.clearAllMocks();
 });
 
-/** Stub URL object-URL lifecycle (absent in Node) so frame tests can run. */
-function stubObjectUrls() {
-  vi.stubGlobal('URL', {
-    createObjectURL: () => `blob:mock/${++objectUrlSeq}`,
-    revokeObjectURL: (url: string) => revoked.push(url),
+function collect(entries: VideoTimeline['assets']['entries'], scenes: Scene[] = []) {
+  return collectVideoAssets({ assets: { entries } } as VideoTimeline, scenes, records, {
+    frameWidth: 1280,
   });
 }
+function add(ref: string, kind: 'image' | 'video') {
+  const mime = kind === 'image' ? 'image/png' : 'video/mp4';
+  records.media.set(ref, { id: 'stage:' + ref, kind, mime, blob: new Blob([ref], { type: mime }) });
+}
+async function snapshot(elements: unknown[], background?: string) {
+  const canvas = {
+    elements,
+    background: background ? { type: 'image', image: { src: background } } : undefined,
+  };
+  const scene = { id: 's1', content: { type: 'slide', canvas } } as unknown as Scene;
+  const { blobs, missing } = await collect([frame], [scene]);
+  expect(missing).toEqual([]);
+  expect(await blobs.get(frame.path)?.text()).toBe('png');
+  expect(slideToPng).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({ width: 1280 }),
+  );
+  return vi.mocked(slideToPng).mock.calls[0][0] as unknown as {
+    elements: Array<{ src: string; poster?: string }>;
+    background?: { image: { src: string } };
+  };
+}
 
-/**
- * Stub the first-frame decode path (`document.createElement('video'|'canvas')`)
- * used by `decodeFirstFramePosterUrl`. The fake <video> drives its load→seek
- * callbacks on the next microtask; the fake <canvas> yields `dataUrl` from
- * `toDataURL`, or — when `dataUrl` is null — throws to simulate a decode/CORS
- * failure so the caller's null-path is exercised. `URL.createObjectURL` (via
- * stubObjectUrls) then turns a produced data URL into a `blob:mock/*` poster.
- */
 function stubFirstFrameDecode(dataUrl: string | null) {
   vi.stubGlobal('document', {
     createElement: (tag: string) => {
@@ -150,205 +101,153 @@ function stubFirstFrameDecode(dataUrl: string | null) {
   });
 }
 
-describe('collectVideoAssets — ossKey fallback for evicted blobs', () => {
-  it('uses the local audio blob when it has bytes (no fetch)', async () => {
-    const fetchSpy = vi.fn();
-    vi.stubGlobal('fetch', fetchSpy);
-    const rec = audioRecord({ blob: new Blob(['x'], { type: 'audio/mpeg' }) });
-
-    const { blobs, missing } = await collectVideoAssets(
-      irWith([{ assetId: 'aud-1', kind: 'audio', path: 'audio/a.mp3', present: true }]),
-      [],
-      records({ audioById: new Map([['aud-1', rec]]) }),
-    );
-
-    expect(blobs.get('audio/a.mp3')).toBe(rec.blob);
-    expect(missing).toHaveLength(0);
-    expect(fetchSpy).not.toHaveBeenCalled();
+describe('collectVideoAssets', () => {
+  it('copies exact audio, video and HTML bytes once per owner', async () => {
+    const html = '<!doctype html>\n<h1>Frozen widget</h1>';
+    const audio = new Blob(['speech']);
+    const video = new Blob(['movie']);
+    records.audio.set('stage:clip', audio);
+    records.videos.set('stage:clip', video);
+    records.html.set('interactive:s1', html);
+    const { blobs, missing } = await collect([
+      { assetId: 'stage:clip', kind: 'audio', path: 'a', present: true },
+      { assetId: 'stage:clip', kind: 'audio', path: 'a', present: true, dedupOf: 'stage:clip' },
+      { assetId: 'stage:clip', kind: 'video', path: 'v', present: true },
+      { assetId: 'interactive:s1', kind: 'html', path: 'h', present: true },
+    ]);
+    expect([...blobs.keys()]).toEqual(['a', 'v', 'h']);
+    expect(blobs.get('a')).toBe(audio);
+    expect(blobs.get('v')).toBe(video);
+    expect(await blobs.get('h')?.text()).toBe(html);
+    expect(blobs.get('h')?.type).toBe('text/html;charset=utf-8');
+    expect(missing).toEqual([]);
   });
-
-  it('fetches audio bytes from ossKey when the local blob was evicted', async () => {
-    const fetched = new Blob(['remote'], { type: 'audio/mpeg' });
-    const fetchSpy = vi.fn(async () => new Response(fetched));
-    vi.stubGlobal('fetch', fetchSpy);
-    const rec = audioRecord({ blob: new Blob([]), ossKey: 'https://cdn/a.mp3' });
-
-    const { blobs, missing } = await collectVideoAssets(
-      irWith([{ assetId: 'aud-1', kind: 'audio', path: 'audio/a.mp3', present: true }]),
-      [],
-      records({ audioById: new Map([['aud-1', rec]]) }),
-    );
-
-    expect(fetchSpy).toHaveBeenCalledWith('https://cdn/a.mp3');
-    expect(await blobs.get('audio/a.mp3')?.text()).toBe('remote');
-    expect(missing).toHaveLength(0);
+  it('reports missing owners and ignores absent and duplicate entries', async () => {
+    const { missing } = await collect([
+      frame,
+      ...(['audio', 'video', 'html', 'image', 'poster'] as const).map((kind) => ({
+        assetId: 'gone',
+        kind,
+        path: kind,
+        present: true,
+      })),
+      { ...frame, path: 'absent', present: false },
+      { ...frame, dedupOf: 'frame:s1' },
+    ]);
+    expect(missing).toEqual([frame.path, 'audio', 'video', 'html', 'image', 'poster']);
   });
-
-  it('reports missing when the blob is empty and there is no ossKey', async () => {
-    const rec = audioRecord({ blob: new Blob([]) });
-    const { blobs, missing } = await collectVideoAssets(
-      irWith([{ assetId: 'aud-1', kind: 'audio', path: 'audio/a.mp3', present: true }]),
-      [],
-      records({ audioById: new Map([['aud-1', rec]]) }),
-    );
-    expect(blobs.has('audio/a.mp3')).toBe(false);
-    expect(missing).toEqual(['audio/a.mp3']);
+  it('resolves background and image keys on a clone and releases both URLs', async () => {
+    add('bg', 'image');
+    add('photo', 'image');
+    const image = { type: 'image', src: 'photo' };
+    const slide = await snapshot([image], 'bg');
+    expect(slide.background?.image.src).toBe('blob:1');
+    expect(slide.elements[0].src).toBe('blob:2');
+    expect(image.src).toBe('photo');
+    expect(vi.mocked(URL.revokeObjectURL).mock.calls.flat()).toEqual(['blob:1', 'blob:2']);
   });
-
-  it('reports missing when the ossKey fetch fails', async () => {
-    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
-    vi.stubGlobal('fetch', fetchSpy);
-    const rec = audioRecord({ blob: new Blob([]), ossKey: 'https://cdn/gone.mp3' });
-
-    const { missing } = await collectVideoAssets(
-      irWith([{ assetId: 'aud-1', kind: 'audio', path: 'audio/a.mp3', present: true }]),
-      [],
-      records({ audioById: new Map([['aud-1', rec]]) }),
+  it('packages shape patterns and chart pictures and inlines them for offline capture', async () => {
+    const pattern = '/api/classroom-media/stage/media/fill.png';
+    const picture = 'https://example.org/point.png';
+    const inline = 'data:image/png;base64,Yw==';
+    const elements = [
+      { type: 'shape', pattern },
+      {
+        type: 'chart',
+        importedStyle: {
+          series: [{ pointImages: { 0: picture, 1: inline } }, { pointImages: { 2: pattern } }],
+        },
+      },
+    ];
+    const scene = { id: 's1', type: 'slide', content: { type: 'slide', canvas: { elements } } };
+    const context = {
+      source: { stage: { id: 'stage' }, scenes: [scene] },
+      options: { format: 'video-project' },
+      signal: new AbortController().signal,
+    } as unknown as ExportContext;
+    const chunks = [];
+    for await (const chunk of videoPackage(context, async () => ({
+      find: async (ref) => ({
+        bytes: 1,
+        mime: 'image/png',
+        read: async () => new Uint8Array([ref === pattern ? 97 : 98]),
+      }),
+      close() {},
+    })))
+      chunks.push(chunk);
+    const zip = await openBytes(Buffer.concat(chunks));
+    const source: VideoSource = JSON.parse(Buffer.from(await zip.read('source.json')).toString());
+    expect(Object.keys(source.media).sort()).toEqual([pattern, picture]);
+    const deps = await sourceDeps(
+      source,
+      async (path, type) => new Blob([new Uint8Array(await zip.read(path))], { type }),
+      {},
     );
-    expect(missing).toEqual(['audio/a.mp3']);
+    records = deps.records;
+    await collect([frame], source.scenes);
+    expect(vi.mocked(slideToPng).mock.calls[0][0].elements).toEqual([
+      { type: 'shape', pattern: 'data:image/png;base64,YQ==' },
+      {
+        type: 'chart',
+        importedStyle: {
+          series: [
+            { pointImages: { 0: 'data:image/png;base64,Yg==', 1: inline } },
+            { pointImages: { 2: 'data:image/png;base64,YQ==' } },
+          ],
+        },
+      },
+    ]);
   });
-
-  it('reports missing when the ossKey fetch throws', async () => {
-    const fetchSpy = vi.fn(async () => {
-      throw new Error('network');
-    });
-    vi.stubGlobal('fetch', fetchSpy);
-    const rec = audioRecord({ blob: new Blob([]), ossKey: 'https://cdn/x.mp3' });
-
-    const { missing } = await collectVideoAssets(
-      irWith([{ assetId: 'aud-1', kind: 'audio', path: 'audio/a.mp3', present: true }]),
-      [],
-      records({ audioById: new Map([['aud-1', rec]]) }),
+  it('releases URLs when capture fails', async () => {
+    add('photo', 'image');
+    vi.mocked(slideToPng).mockRejectedValueOnce(new Error('capture failed'));
+    const scene = {
+      id: 's1',
+      content: { type: 'slide', canvas: { elements: [{ type: 'image', src: 'photo' }] } },
+    } as unknown as Scene;
+    expect((await collect([frame], [scene])).missing).toEqual([frame.path]);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:1');
+  });
+  it('resolves a concrete video key ahead of a stale ref and uses the independent poster', async () => {
+    add('cover', 'image');
+    add('stale', 'video');
+    add('/clip.mp4', 'video');
+    const slide = await snapshot([
+      { type: 'video', mediaRef: 'stale', src: '/clip.mp4', poster: 'cover' },
+    ]);
+    expect(slide.elements[0]).toMatchObject({ src: 'blob:2', poster: 'blob:1' });
+    expect(await Promise.all(urls.map((b) => b.text()))).toEqual(['cover', '/clip.mp4']);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+  });
+  it('keeps inline data and drops missing keys without fetching them', async () => {
+    const data = 'data:image/png;base64,AAAA';
+    const video = 'data:video/mp4;base64,AAAA';
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const slide = await snapshot(
+      [
+        { type: 'image', src: data },
+        { type: 'image', src: 'gone' },
+        { type: 'video', src: video, poster: data },
+        { type: 'video', src: '/gone', poster: 'gone' },
+      ],
+      'gone',
     );
-    expect(missing).toEqual(['audio/a.mp3']);
+    expect(slide.background?.image.src).toBe('');
+    expect(slide.elements.map((e) => e.src)).toEqual([data, '', video, '']);
+    expect(slide.elements[2].poster).toBe(data);
+    expect(slide.elements[3].poster).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
   });
-
-  it('fetches a video clip from ossKey and a poster from posterOssKey', async () => {
-    const fetchSpy = vi.fn(async (url: string) => new Response(new Blob([url])));
-    vi.stubGlobal('fetch', fetchSpy);
-    const rec = videoRecord({
-      blob: new Blob([]),
-      ossKey: 'https://cdn/v.mp4',
-      posterOssKey: 'https://cdn/v.jpg',
-    });
-
-    const { blobs, missing } = await collectVideoAssets(
-      irWith([
-        { assetId: 'stage:el-1', kind: 'video', path: 'media/v.mp4', present: true },
-        { assetId: 'stage:el-1', kind: 'poster', path: 'media/v.jpg', present: true },
-      ]),
-      [],
-      records({ mediaByElementId: new Map([['el-1', rec]]) }),
-    );
-
-    expect(await blobs.get('media/v.mp4')?.text()).toBe('https://cdn/v.mp4');
-    expect(await blobs.get('media/v.jpg')?.text()).toBe('https://cdn/v.jpg');
-    expect(missing).toHaveLength(0);
-  });
-});
-
-describe('collectVideoAssets — frame base restores evicted generated media', () => {
-  const frameEntry = {
-    assetId: 'frame:s1',
-    kind: 'frame' as const,
-    path: 'frames/s1.png',
-    present: true,
-  };
-
-  it('restores an evicted generated image via ossKey before snapshotting', async () => {
-    const fetchSpy = vi.fn(async () => new Response(new Blob(['remote-img'])));
-    vi.stubGlobal('fetch', fetchSpy);
-    stubObjectUrls();
-    // mediaByElementId is keyed by elementId (the `stageId:` prefix stripped).
-    const rec = imageRecord({ blob: new Blob([]), ossKey: 'https://cdn/img.png' });
-
-    const { blobs, missing } = await collectVideoAssets(
-      irWith([frameEntry]),
-      [slideScene({ type: 'image', src: 'gen_img_1' })],
-      records({ mediaByElementId: new Map([['gen_img_1', rec]]) }),
-    );
-
-    expect(fetchSpy).toHaveBeenCalledWith('https://cdn/img.png');
-    // The snapshotted slide kept the media as an objectURL, not cleared to ''.
-    expect(capturedSlides[0].elements[0].src).toMatch(/^blob:mock\//);
-    expect(blobs.has('frames/s1.png')).toBe(true);
-    expect(missing).toHaveLength(0);
-    expect(revoked).toHaveLength(1); // objectURL released after the snapshot
-  });
-
-  it('restores an evicted generated video + poster via ossKey / posterOssKey', async () => {
-    const fetchSpy = vi.fn(async (url: string) => new Response(new Blob([url])));
-    vi.stubGlobal('fetch', fetchSpy);
-    stubObjectUrls();
-    const rec = videoRecord({
-      id: 'stage:gen_vid_1',
-      blob: new Blob([]),
-      ossKey: 'https://cdn/v.mp4',
-      posterOssKey: 'https://cdn/v.jpg',
-    });
-
-    await collectVideoAssets(
-      irWith([frameEntry]),
-      [slideScene({ type: 'video', mediaRef: 'gen_vid_1' })],
-      records({ mediaByElementId: new Map([['gen_vid_1', rec]]) }),
-    );
-
-    expect(fetchSpy).toHaveBeenCalledWith('https://cdn/v.mp4');
-    expect(fetchSpy).toHaveBeenCalledWith('https://cdn/v.jpg');
-    expect(capturedSlides[0].elements[0].src).toMatch(/^blob:mock\//);
-    expect(capturedSlides[0].elements[0].poster).toMatch(/^blob:mock\//);
-    expect(revoked).toHaveLength(2); // video + poster objectURLs both released
-  });
-
-  it('decodes a first-frame poster when a generated video has no stored poster', async () => {
-    stubObjectUrls();
-    stubFirstFrameDecode('data:image/png;base64,FIRSTFRAME');
-    // A present video with bytes but NO poster / posterOssKey.
-    const rec = videoRecord({
-      id: 'stage:gen_vid_1',
-      blob: new Blob(['video-bytes'], { type: 'video/mp4' }),
-    });
-
-    await collectVideoAssets(
-      irWith([frameEntry]),
-      [slideScene({ type: 'video', mediaRef: 'gen_vid_1' })],
-      records({ mediaByElementId: new Map([['gen_vid_1', rec]]) }),
-    );
-
-    // The snapshotted slide got a poster (the decoded first frame), not blank.
-    expect(capturedSlides[0].elements[0].src).toMatch(/^blob:mock\//);
-    expect(capturedSlides[0].elements[0].poster).toBe('data:image/png;base64,FIRSTFRAME');
-  });
-
-  it('leaves the video posterless (no throw) when first-frame decode fails', async () => {
-    stubObjectUrls();
-    stubFirstFrameDecode(null); // decode error / CORS-tainted → null
-    const rec = videoRecord({
-      id: 'stage:gen_vid_1',
-      blob: new Blob(['video-bytes'], { type: 'video/mp4' }),
-    });
-
-    const { blobs } = await collectVideoAssets(
-      irWith([frameEntry]),
-      [slideScene({ type: 'video', mediaRef: 'gen_vid_1' })],
-      records({ mediaByElementId: new Map([['gen_vid_1', rec]]) }),
-    );
-
-    expect(capturedSlides[0].elements[0].src).toMatch(/^blob:mock\//);
-    expect(capturedSlides[0].elements[0].poster).toBeUndefined();
-    expect(blobs.has('frames/s1.png')).toBe(true); // frame still rendered
-  });
-
-  it('clears an image whose blob is evicted and has no ossKey', async () => {
-    stubObjectUrls();
-    const rec = imageRecord({ blob: new Blob([]) });
-
-    await collectVideoAssets(
-      irWith([frameEntry]),
-      [slideScene({ type: 'image', src: 'gen_img_1' })],
-      records({ mediaByElementId: new Map([['gen_img_1', rec]]) }),
-    );
-
-    expect(capturedSlides[0].elements[0].src).toBe('');
-  });
+  it.each(['data:image/png;base64,FIRSTFRAME', null])(
+    'uses the first frame when available and tolerates decode failure (%s)',
+    async (data) => {
+      stubFirstFrameDecode(data);
+      add('clip', 'video');
+      const slide = await snapshot([{ type: 'video', mediaRef: 'clip' }]);
+      expect(slide.elements[0].src).toBe('blob:1');
+      expect(slide.elements[0].poster).toBe(data ?? undefined);
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+    },
+  );
 });

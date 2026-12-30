@@ -1,0 +1,225 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import type { ModelConfigFile } from '@/lib/server/model-config/openmaic-yml';
+import { check } from '@/tests/helpers/model-settings-handlers';
+
+import { RECORDING, speechCall } from '../helpers/speech-call';
+
+// Force-off route guards (#665): mirror the TTS contract — a server-disabled
+// provider is rejected with 403 PROVIDER_DISABLED before any credential or
+// generation logic runs, and a disabled provider is never picked as the
+// server-side default.
+
+const mocks = vi.hoisted(() => ({
+  testImageConnectivity: vi.fn(),
+  testVideoConnectivity: vi.fn(),
+  transcribeAudio: vi.fn(),
+}));
+
+vi.mock('@/lib/server/media/image-registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/server/media/image-registry')>();
+  return {
+    ...actual,
+    testImageConnectivity: mocks.testImageConnectivity,
+  };
+});
+
+vi.mock('@/lib/server/media/video-registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/server/media/video-registry')>();
+  return {
+    ...actual,
+    testVideoConnectivity: mocks.testVideoConnectivity,
+  };
+});
+
+vi.mock('@/lib/audio/asr-providers', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/audio/asr-providers')>();
+  return { ...actual, transcribeAudio: mocks.transcribeAudio };
+});
+
+vi.mock('@/lib/logger', () => ({
+  createLogger: () => ({
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  }),
+}));
+
+const CAP_ENV_PREFIXES = [
+  'IMAGE_OPENAI',
+  'IMAGE_SEEDREAM',
+  'IMAGE_QWEN_IMAGE',
+  'IMAGE_NANO_BANANA',
+  'IMAGE_MINIMAX',
+  'IMAGE_GROK',
+  'IMAGE_LEMONADE',
+  'IMAGE_COMFYUI',
+  'VIDEO_SEEDANCE',
+  'VIDEO_KLING',
+  'VIDEO_VEO',
+  'VIDEO_SORA',
+  'VIDEO_MINIMAX',
+  'VIDEO_GROK',
+  'VIDEO_HAPPYHORSE',
+  'ASR_OPENAI',
+  'ASR_QWEN',
+  'ASR_AZURE',
+  'ASR_FUNASR',
+  'ASR_LEMONADE',
+  'ASR_BROWSER_NATIVE',
+];
+
+function clearCapabilityEnv() {
+  for (const prefix of CAP_ENV_PREFIXES) {
+    delete process.env[`${prefix}_API_KEY`];
+    delete process.env[`${prefix}_BASE_URL`];
+    delete process.env[`${prefix}_MODELS`];
+    delete process.env[`${prefix}_ENABLED`];
+  }
+}
+
+async function deployment(config: ModelConfigFile | null) {
+  const { setDeploymentConfigForTests } = await import('@/lib/server/model-config/runtime');
+  setDeploymentConfigForTests({
+    layer: config && { source: 'deployment', config },
+    legacy: false,
+    notices: [],
+  });
+}
+
+function jsonRequest(
+  url: string,
+  body: Record<string, unknown>,
+  headers: Record<string, string> = {},
+) {
+  return new NextRequest(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+describe('capability force-off route guards (#665)', () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.unstubAllEnvs();
+    clearCapabilityEnv();
+    await deployment(null);
+    mocks.testImageConnectivity.mockReset().mockResolvedValue({ success: true, message: 'ok' });
+    mocks.testVideoConnectivity.mockReset().mockResolvedValue({ success: true, message: 'ok' });
+    mocks.transcribeAudio.mockReset().mockResolvedValue({ text: 'hello' });
+  });
+
+  describe('image', () => {
+    it('rejects a retired header before a disabled provider can be called', async () => {
+      vi.stubEnv('IMAGE_OPENAI_ENABLED', 'false');
+      vi.stubEnv('ACCESS_CODE', '');
+      const { proxy } = await import('@/proxy');
+      const response = await proxy(
+        jsonRequest(
+          'http://localhost/api/generate/tts',
+          { prompt: 'a cat' },
+          {
+            'x-image-provider': 'openai-image',
+            'x-api-key': 'client-key',
+          },
+        ),
+      );
+      expect(response.status).toBe(400);
+      expect(mocks.testImageConnectivity).not.toHaveBeenCalled();
+    });
+
+    it('the image check answers 403 for a force-disabled provider', async () => {
+      await deployment({
+        providers: { media: { preset: 'openai-image', apiKey: 'key', models: ['gpt-image-2'] } },
+      });
+      vi.stubEnv('IMAGE_OPENAI_ENABLED', 'false');
+
+      const res = await check('media', 'image', 'gpt-image-2');
+      const json = await res.json();
+
+      expect(res.status).toBe(403);
+      expect(json).toMatchObject({ error: { code: 'PROVIDER_DISABLED' } });
+      expect(mocks.testImageConnectivity).not.toHaveBeenCalled();
+    });
+
+    it('the image check reaches the provider when it is enabled', async () => {
+      await deployment({
+        providers: { media: { preset: 'openai-image', apiKey: 'key', models: ['gpt-image-2'] } },
+      });
+
+      const res = await check('media', 'image', 'gpt-image-2');
+
+      expect(res.status).toBe(200);
+      expect(mocks.testImageConnectivity).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'openai-image', model: 'gpt-image-2' }),
+      );
+    });
+  });
+
+  describe('video', () => {
+    it('the video check answers 403 for a force-disabled provider', async () => {
+      await deployment({
+        providers: {
+          media: { preset: 'grok-video', apiKey: 'key', models: ['grok-imagine-video'] },
+        },
+      });
+      vi.stubEnv('VIDEO_GROK_ENABLED', 'false');
+
+      const res = await check('media', 'video', 'grok-imagine-video');
+      const json = await res.json();
+
+      expect(res.status).toBe(403);
+      expect(json).toMatchObject({ error: { code: 'PROVIDER_DISABLED' } });
+      expect(mocks.testVideoConnectivity).not.toHaveBeenCalled();
+    });
+
+    it('the video check reaches the provider when it is enabled', async () => {
+      await deployment({
+        providers: {
+          media: { preset: 'grok-video', apiKey: 'key', models: ['grok-imagine-video'] },
+        },
+      });
+
+      const res = await check('media', 'video', 'grok-imagine-video');
+
+      expect(res.status).toBe(200);
+      expect(mocks.testVideoConnectivity).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'grok-video', model: 'grok-imagine-video' }),
+      );
+    });
+  });
+
+  describe('asr (transcription)', () => {
+    it('fails loudly instead of guessing a vendor when no enabled ASR backend exists', async () => {
+      vi.stubEnv('ASR_OPENAI_API_KEY', 'sk-asr');
+      vi.stubEnv('ASR_OPENAI_ENABLED', 'false');
+
+      // No enabled server backend must not fall through to a hardcoded vendor.
+      const res = await speechCall('transcribe', { body: RECORDING });
+      const json = await res.json();
+
+      expect(res.status).toBe(400);
+      expect(json).toMatchObject({ error: { code: 'MISSING_PROVIDER' } });
+      expect(mocks.transcribeAudio).not.toHaveBeenCalled();
+    });
+
+    it('uses the configured server ASR backend', async () => {
+      vi.stubEnv('ASR_OPENAI_API_KEY', 'sk-openai');
+      vi.stubEnv('ASR_OPENAI_ENABLED', 'false');
+      await deployment({
+        providers: { speech: { preset: 'qwen-asr', apiKey: 'sk-qwen' } },
+        slots: { asr: 'speech:qwen3-asr-flash' },
+      });
+
+      const res = await speechCall('transcribe', { body: RECORDING });
+
+      expect(res.status).toBe(200);
+      expect(mocks.transcribeAudio).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'qwen-asr', apiKey: 'sk-qwen' }),
+        expect.any(File),
+      );
+    });
+  });
+});

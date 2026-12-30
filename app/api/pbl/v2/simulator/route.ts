@@ -12,6 +12,7 @@
  * Only relevant for scenario projects in a `scenarioStage === 'roleplay'`
  * milestone; `runSimulatorTurn` gates this and errors out otherwise.
  */
+import { modelAuthorizationResponse } from '@/lib/server/api-response';
 
 import type { NextRequest } from 'next/server';
 
@@ -23,8 +24,8 @@ import { createSSEResponse } from '@/lib/pbl/v2/api/sse';
 import { applyRequestLocaleToProject } from '@/lib/pbl/v2/api/locale';
 import { runSimulatorTurn, type SimulatorPhase } from '@/lib/pbl/v2/agents/simulator';
 import type { PBLProjectV2 } from '@/lib/pbl/v2/types';
-
-export const maxDuration = 300;
+import { connectionsOf } from '@/lib/server/connection-text';
+import { withRequestServiceCaller } from '@/lib/server/service-calls/request';
 
 const log = createLogger('PBL v2 Simulator API');
 
@@ -36,7 +37,11 @@ interface SimulatorRequest {
   phase?: SimulatorPhase;
 }
 
-export async function POST(req: NextRequest) {
+export function POST(req: NextRequest) {
+  return withRequestServiceCaller(req, () => handle(req));
+}
+
+async function handle(req: NextRequest): Promise<Response> {
   let body: SimulatorRequest;
   try {
     body = (await req.json()) as SimulatorRequest;
@@ -50,8 +55,10 @@ export async function POST(req: NextRequest) {
 
   let resolved;
   try {
-    resolved = await resolveModelFromRequest(req, body, 'pbl-v2-runtime:simulator');
+    resolved = await resolveModelFromRequest(req, 'pbl-v2-runtime:simulator');
   } catch (err) {
+    const authorization = modelAuthorizationResponse(err);
+    if (authorization) return authorization;
     log.error('Model resolution failed:', err);
     return apiError('INVALID_REQUEST', 400, err instanceof Error ? err.message : String(err));
   }
@@ -69,6 +76,6 @@ export async function POST(req: NextRequest) {
       thinkingConfig,
       signal: req.signal,
     }),
-    { signal: req.signal },
+    { signal: req.signal, connections: connectionsOf(resolved) },
   );
 }

@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NextConfig } from 'next';
+import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
 
 async function loadConfig(): Promise<NextConfig> {
   vi.resetModules();
   const mod = await import('@/next.config');
-  return mod.default;
+  return mod.default(PHASE_DEVELOPMENT_SERVER);
 }
 
 describe('Security response headers', () => {
@@ -78,5 +79,27 @@ describe('Security response headers', () => {
         value: "frame-ancestors 'self' https://a.example.com https://b.example.com",
       });
     });
+  });
+
+  it('lets browsers reuse provider logos instead of revalidating each one', async () => {
+    const headerGroups = await (await loadConfig()).headers!();
+    const logos = headerGroups.find((g) => g.source === '/logos/:path*');
+    const cache = logos?.headers.find((h) => h.key === 'Cache-Control')?.value ?? '';
+    expect(cache).toMatch(/max-age=[1-9]/);
+    expect(cache).not.toContain('immutable');
+  });
+
+  it('has browsers check the papercraft player for changes, not the pinned libraries', async () => {
+    const headerGroups = await (await loadConfig()).headers!();
+    const cacheRules = headerGroups.flatMap(({ source, headers }) =>
+      headers
+        .filter(({ key }) => key === 'Cache-Control' && source.startsWith('/vendor/interactive/'))
+        .map(({ value }) => [source, value]),
+    );
+    // Next applies matching rules in order, so the last one decides.
+    expect(cacheRules).toEqual([
+      ['/vendor/interactive/:path*', 'public, max-age=31536000, immutable'],
+      ['/vendor/interactive/popbook@1.0.0/:path*', 'no-cache'],
+    ]);
   });
 });

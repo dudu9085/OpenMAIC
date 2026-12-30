@@ -1,0 +1,104 @@
+export const MAX_COMPOSER_MATERIALS = 20;
+export const MATERIAL_UPLOAD_CONCURRENCY = 3;
+
+export function canAcceptMaterialFiles(occupied: number, selected: number): boolean {
+  return occupied + selected <= MAX_COMPOSER_MATERIALS;
+}
+
+export interface MaterialUploadIdentityGate {
+  identityEstablished: boolean;
+  bootstrapTail: Promise<void>;
+  queue: MaterialUploadQueue;
+}
+
+export function createMaterialUploadIdentityGate(): MaterialUploadIdentityGate {
+  return {
+    identityEstablished: false,
+    bootstrapTail: Promise.resolve(),
+    queue: new MaterialUploadQueue(MATERIAL_UPLOAD_CONCURRENCY),
+  };
+}
+
+class MaterialUploadQueue {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(private readonly concurrency: number) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.concurrency) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await task();
+    } finally {
+      this.active -= 1;
+      this.waiting.shift()?.();
+    }
+  }
+}
+
+async function mapWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  task: (item: T) => Promise<unknown>,
+): Promise<void> {
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next];
+        next += 1;
+        await task(item);
+      }
+    }),
+  );
+}
+
+/**
+ * The owner cookie is HttpOnly, so the browser cannot reliably tell whether a
+ * batch starts without an identity. Wait for the first successful response
+ * (and therefore its Set-Cookie) before parallelising the rest. If an upload
+ * fails, keep serialising until one succeeds so subsequent anonymous requests
+ * cannot mint competing owners.
+ */
+export async function uploadFirstSuccessfulThenParallel<T>(
+  items: T[],
+  upload: (item: T) => Promise<boolean>,
+  onIdentityEstablished: () => void = () => undefined,
+): Promise<void> {
+  for (let index = 0; index < items.length; index += 1) {
+    if (await upload(items[index])) {
+      onIdentityEstablished();
+      await mapWithConcurrency(items.slice(index + 1), MATERIAL_UPLOAD_CONCURRENCY, upload);
+      return;
+    }
+  }
+}
+
+/**
+ * Queue batches only until one successful response establishes the HttpOnly
+ * owner cookie. Later batches enter the shared three-request queue directly.
+ */
+export function scheduleMaterialUploadBatch<T>(
+  gate: MaterialUploadIdentityGate,
+  items: T[],
+  upload: (item: T) => Promise<boolean>,
+): Promise<void> {
+  const queuedUpload = (item: T) => gate.queue.run(() => upload(item));
+  const run = async () => {
+    if (gate.identityEstablished) {
+      await Promise.all(items.map(queuedUpload));
+      return;
+    }
+    await uploadFirstSuccessfulThenParallel(items, queuedUpload, () => {
+      gate.identityEstablished = true;
+    });
+  };
+
+  if (gate.identityEstablished) return run();
+  const scheduled = gate.bootstrapTail.then(run);
+  gate.bootstrapTail = scheduled.catch(() => undefined);
+  return scheduled;
+}

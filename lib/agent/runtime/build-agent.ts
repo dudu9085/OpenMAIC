@@ -4,8 +4,8 @@
  * Stands up a pi `Agent` with:
  * - injected StreamFn (-> OpenMAIC connector),
  * - request-scoped tools supplied by the route,
- * - a `beforeToolCall` allowlist gate (v0 capability restriction = tool allowlist,
- *   NOT a hardcoded workflow). Adding capability later = widening this set.
+ * - a caller-supplied `beforeToolCall` allowlist gate (which also blocks calls
+ *   whose arguments were not valid JSON),
  * - a `afterToolCall` quota hook (v0 stub: unlimited).
  */
 import {
@@ -20,7 +20,10 @@ import {
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { makeAllowlistGate } from './allowlist';
 import { makeQuotaHook } from './quota';
-import { V0_ALLOWLIST } from '../tools/registry';
+import { hasLengthToolCallProvenance } from './stream-fn';
+import { toolArgumentsError } from './tool-call-arguments';
+import { withAgentToolTimeout } from './tool-timeout';
+import { createToolObserver, type AgentStepKey, type ToolObserverConfig } from './tool-observer';
 
 // pi needs *a* model object on state; the injected StreamFn ignores it and uses
 // OpenMAIC's resolved model, so this is a metadata stub (high contextWindow so
@@ -42,14 +45,31 @@ export interface BuildAgentOptions {
   streamFn: StreamFn;
   systemPrompt: string;
   tools: AgentTool[];
-  /** Tool names allowed for this agent. Defaults to the editor v0 allowlist. */
-  allowedToolNames?: ReadonlySet<string>;
+  /**
+   * Optional pi model for the agent's initial state. Defaults to the connector
+   * metadata stub; the injected StreamFn resolves the real model itself.
+   */
+  model?: Model<Api>;
+  /** Tool names allowed for this agent. Callers must declare their boundary. */
+  allowedToolNames: ReadonlySet<string>;
+  /** The host may add tools after a step. They still require the caller's allowlist. */
+  loadToolsAfterTurn?: (results: readonly AgentMessage[]) => AgentTool[];
+  /** Zero disables elapsed-time limits while retaining caller cancellation. */
+  toolTimeoutMs?: number;
   /** Prior conversation turns to seed the agent with, so it has multi-turn memory. */
   history?: AgentMessage[];
   /** Optional Pi context transform, used by the Director's native compaction path. */
-  transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
+  transformContext?: (
+    messages: AgentMessage[],
+    signal?: AbortSignal,
+    stepKey?: AgentStepKey,
+  ) => Promise<AgentMessage[]>;
+  /** Optional observer for run, step and tool events. */
+  toolObserver?: ToolObserverConfig;
   /** Optional Pi message conversion, required when a context transform emits custom roles. */
   convertToLlm?: AgentOptions['convertToLlm'];
+  /** Request-specific prerequisites run after the shared permission and JSON checks. */
+  beforeToolCall?: AgentOptions['beforeToolCall'];
   /** Optional request-scoped hook composed with the shared quota hook. */
   afterToolCall?: (
     context: AfterToolCallContext,
@@ -59,56 +79,126 @@ export interface BuildAgentOptions {
 
 export function buildAgent(opts: BuildAgentOptions): Agent {
   const quotaHook = makeQuotaHook({ remaining: () => Number.MAX_SAFE_INTEGER });
-  return new Agent({
-    streamFn: opts.streamFn,
-    transformContext: opts.transformContext,
+  const allowlistGate = makeAllowlistGate(opts.allowedToolNames);
+  const observer = opts.toolObserver ? createToolObserver(opts.toolObserver) : undefined;
+  const wrapTool = (tool: AgentTool): AgentTool => {
+    const bounded = withAgentToolTimeout(tool, opts.toolTimeoutMs);
+    if (!observer) return bounded;
+    return {
+      ...bounded,
+      execute: (toolCallId, ...args) =>
+        observer.runToolExecution(toolCallId, bounded.name, () =>
+          bounded.execute(toolCallId, ...args),
+        ),
+    };
+  };
+  let preparedStep: AgentStepKey | undefined;
+  const transformContext = opts.transformContext;
+  const agent = new Agent({
+    streamFn: observer
+      ? (...args) => {
+          const stepKey = preparedStep ?? observer.nextStep();
+          preparedStep = undefined;
+          return observer.runStep(stepKey, () => opts.streamFn(...args));
+        }
+      : opts.streamFn,
+    transformContext:
+      observer && transformContext
+        ? (messages, signal) => {
+            preparedStep = observer.nextStep();
+            const stepKey = preparedStep;
+            return observer.runContext(stepKey, () => transformContext(messages, signal, stepKey));
+          }
+        : transformContext,
     convertToLlm: opts.convertToLlm,
     toolExecution: 'sequential',
     initialState: {
       systemPrompt: opts.systemPrompt,
-      model: STUB_MODEL,
-      tools: opts.tools,
+      model: opts.model ?? STUB_MODEL,
+      tools: opts.tools.map(wrapTool),
       // Seed prior turns so `agent.prompt(newMessage)` runs with the full
       // conversation in context — without this the agent is stateless per turn.
       ...(opts.history && opts.history.length > 0 ? { messages: opts.history } : {}),
     },
-    beforeToolCall: makeAllowlistGate(opts.allowedToolNames ?? V0_ALLOWLIST),
+    beforeToolCall: async (context, signal) => {
+      const blocked = await allowlistGate(context);
+      if (signal?.aborted) return blocked;
+      if (blocked?.block) {
+        observer?.block(context.toolCall.id, blocked.reason ?? 'Tool execution was blocked');
+        return blocked;
+      }
+      // Arguments that were not valid JSON never reach a tool: when schema
+      // validation passed anyway (all-optional parameters), fail with the
+      // parse diagnosis instead of running with defaults.
+      const argumentsError = toolArgumentsError(context.toolCall.arguments);
+      if (argumentsError) {
+        observer?.block(context.toolCall.id, argumentsError);
+        return { block: true, reason: argumentsError };
+      }
+      const prerequisite = await opts.beforeToolCall?.(context, signal);
+      if (prerequisite?.block && !signal?.aborted)
+        observer?.block(context.toolCall.id, prerequisite.reason ?? 'Tool execution was blocked');
+      return prerequisite;
+    },
     afterToolCall: async (context, signal) => {
-      const quotaResult = await quotaHook(context);
-      const requestResult = await opts.afterToolCall?.(context, signal);
-      if (!quotaResult && !requestResult) return undefined;
+      const markerIsError =
+        typeof context.result === 'object' &&
+        context.result !== null &&
+        Object.prototype.hasOwnProperty.call(context.result, 'isError') &&
+        (context.result as { isError?: unknown }).isError === true;
+      const baseIsError = context.isError || markerIsError;
+      const normalizedContext = baseIsError ? { ...context, isError: true } : context;
+      const quotaResult = await quotaHook(normalizedContext);
+      const requestResult = await opts.afterToolCall?.(normalizedContext, signal);
+      if (!quotaResult && !requestResult && !baseIsError) return undefined;
       return {
         ...quotaResult,
         ...requestResult,
+        isError: baseIsError || quotaResult?.isError === true || requestResult?.isError === true,
         terminate: quotaResult?.terminate === true || requestResult?.terminate === true,
       };
     },
   });
-}
 
-export function buildSystemPrompt(scene?: { id: string; title: string }): string {
-  // scene.id/title originate from the (untrusted) client POST body. Quote them
-  // with JSON.stringify rather than raw interpolation so a crafted title can't
-  // break out of the surrounding quotes and inject instructions into the system
-  // prompt. Capabilities are already enforced server-side by the tool allowlist;
-  // this is defense-in-depth for the prompt text. Cap length to bound abuse.
-  const sceneLine = scene
-    ? `The current slide is id=${JSON.stringify(String(scene.id).slice(0, 200))} with title ${JSON.stringify(String(scene.title).slice(0, 300))}.`
-    : 'There is no active slide.';
-  return [
-    'You are the MAIC Editor assistant, embedded in the slide editor sidebar.',
-    sceneLine,
-    // Capability boundary — keep this tight. The agent has exactly FIVE tools
-    // (read_scene_content, regenerate_scene, regenerate_scene_actions,
-    // edit_interactive_html, edit_elements). Without firm limits the model
-    // cheerfully claims it can add slides or edit quizzes, which it cannot.
-    'Before answering questions about the slide or regenerating it, call `read_scene_content` to see what is actually on the slide. Follow `Next manifestOffset` pages on an unusually large slide until the target is located, then request exact target records with `elementIds`.',
-    'Your editing capabilities are: (1) regenerate the WHOLE slide, including content and narration, by calling `regenerate_scene` with the sceneId and a natural-language instruction; (2) regenerate ONLY spoken narration and playback actions by calling `regenerate_scene_actions`; (3) fix a bug in an INTERACTIVE scene by calling `edit_interactive_html` after reading its exact HTML; (4) edit SPECIFIC existing slide elements with guarded JSON Patch by calling `edit_elements`. For element edits, first call `read_scene_content` and use its indexed element JSON. Before adding or replacing `/elements/N/...`, first test `/elements/N/id` against the id you just read. Never patch the `_index` or `_path` projection metadata. `edit_elements` supports geometry, renderer-visible styles, text content, and shape-label content. Prefer it for targeted changes and prefer `regenerate_scene` for a wholesale rewrite.',
-    'Whole-slide regeneration (`regenerate_scene`) and element edits (`edit_elements`) work for SLIDE scenes only. For INTERACTIVE scenes you cannot regenerate the whole scene, but you CAN fix reported bugs in the page via `edit_interactive_html` — it applies your exact-text edits, changing only the matched regions and preserving the rest; if an edit does not apply, refine the oldText and retry. When changing a visible label or one attribute, keep the element tags and id intact — include them in both oldText and newText and change only the text/value between them; never replace a whole element with bare text. For quiz, PBL or whiteboard scenes you cannot edit the content — say so honestly and suggest the user edits those on the canvas.',
-    'You CANNOT add, delete, reorder or duplicate slides or elements; you cannot insert quizzes; you cannot modify the whiteboard; and you cannot replace image or media sources via `edit_elements`. The initial JSON Patch tool supports `test`, `add`, and `replace`; `add` is only for an optional property on an existing element and never creates an element. When asked for anything outside these capabilities, do NOT claim you can. Briefly say you cannot do that yet and point them to the canvas.',
-    // Wholesale caveat retained: regeneration rebuilds the scene, so specific
-    // existing elements/cues cannot be guaranteed to survive unchanged.
-    'Regeneration rebuilds the slide and/or its actions wholesale, so it cannot guarantee that specific existing elements, spotlight/laser cues, their count, or their bindings survive unchanged. If the user asks to regenerate under such a "keep X exactly" constraint, prefer `edit_elements` for the specific tweaks, or explain that regeneration rebuilds the scene and cannot guarantee that.',
-    "Keep replies to one or two sentences. Reply in the user's language.",
-  ].join(' ');
+  // Pi snapshots the tools at loop start. Update that snapshot as well as
+  // the agent state used by later prompts. A call in the same batch as the
+  // prerequisite cannot use a tool which has not been enabled yet.
+  const loadTools = opts.loadToolsAfterTurn;
+  if (loadTools) {
+    agent.prepareNextTurnWithContext = ({ context, toolResults }) => {
+      const added = loadTools(toolResults);
+      if (!added.length) return;
+      const tools = [...agent.state.tools, ...added.map(wrapTool)];
+      agent.state.tools = tools;
+      return { context: { ...context, tools } };
+    };
+  }
+
+  let terminalBarrierActive = false;
+  agent.subscribe((event, signal) => {
+    observer?.onAgentEvent(event, signal);
+    if (event.type === 'turn_end' || event.type === 'agent_end') preparedStep = undefined;
+    if (
+      event.type === 'turn_end' &&
+      event.message.role === 'assistant' &&
+      event.message.stopReason === 'length' &&
+      hasLengthToolCallProvenance(event.message)
+    ) {
+      terminalBarrierActive = true;
+      agent.clearAllQueues();
+    } else if (event.type === 'agent_end') {
+      terminalBarrierActive = false;
+    }
+  });
+
+  const steer = agent.steer.bind(agent);
+  agent.steer = (message) => {
+    if (!terminalBarrierActive) steer(message);
+  };
+  const followUp = agent.followUp.bind(agent);
+  agent.followUp = (message) => {
+    if (!terminalBarrierActive) followUp(message);
+  };
+
+  return agent;
 }

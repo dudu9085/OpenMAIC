@@ -4,10 +4,23 @@ import * as React from 'react';
 import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui';
 
 import { cn } from '@/lib/utils';
+import { useFloatingLayerOwnerProps } from '@/components/ui/floating-layer-owner';
 import { CheckIcon, ChevronRightIcon } from 'lucide-react';
 
+/** The menu's trigger, once mounted: the content is portalled next to it. */
+const TriggerContext = React.createContext<{
+  trigger: HTMLElement | null;
+  setTrigger: (trigger: HTMLElement | null) => void;
+}>({ trigger: null, setTrigger: () => {} });
+
 function DropdownMenu({ ...props }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  return <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
+  const [trigger, setTrigger] = React.useState<HTMLElement | null>(null);
+  const value = React.useMemo(() => ({ trigger, setTrigger }), [trigger]);
+  return (
+    <TriggerContext.Provider value={value}>
+      <DropdownMenuPrimitive.Root data-slot="dropdown-menu" {...props} />
+    </TriggerContext.Provider>
+  );
 }
 
 function DropdownMenuPortal({
@@ -17,9 +30,30 @@ function DropdownMenuPortal({
 }
 
 function DropdownMenuTrigger({
+  ref,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Trigger>) {
-  return <DropdownMenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
+  const { setTrigger } = React.useContext(TriggerContext);
+  const mergedRef = React.useCallback(
+    (node: HTMLButtonElement | null) => {
+      setTrigger(node);
+      if (typeof ref === 'function') {
+        const cleanup = ref(node);
+        // React calls a returned cleanup in place of the ref with null.
+        if (typeof cleanup === 'function')
+          return () => {
+            setTrigger(null);
+            cleanup();
+          };
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref, setTrigger],
+  );
+  return (
+    <DropdownMenuPrimitive.Trigger ref={mergedRef} data-slot="dropdown-menu-trigger" {...props} />
+  );
 }
 
 function DropdownMenuContent({
@@ -28,8 +62,17 @@ function DropdownMenuContent({
   sideOffset = 4,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Content>) {
+  const ownerProps = useFloatingLayerOwnerProps();
+  // Pro popovers need to inherit the workspace shell's scoped tokens. Keep the
+  // ordinary document.body portal everywhere else so classic mode retains its
+  // existing positioning and visual defaults. That includes a dialog opened
+  // over the workspace: it is portalled to the body with the same z-index, so
+  // a menu of its own placed inside the workspace would open underneath it.
+  const { trigger } = React.useContext(TriggerContext);
+  const workspaceRoot = trigger?.closest<HTMLElement>('.ws-root') ?? undefined;
+
   return (
-    <DropdownMenuPrimitive.Portal>
+    <DropdownMenuPrimitive.Portal container={workspaceRoot}>
       <DropdownMenuPrimitive.Content
         data-slot="dropdown-menu-content"
         sideOffset={sideOffset}
@@ -38,6 +81,7 @@ function DropdownMenuContent({
           'data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 ring-foreground/10 bg-popover text-popover-foreground min-w-32 rounded-md p-1 shadow-md ring-1 duration-100 z-50 max-h-(--radix-dropdown-menu-content-available-height) w-(--radix-dropdown-menu-trigger-width) origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto data-[state=closed]:overflow-hidden',
           className,
         )}
+        {...ownerProps}
         {...props}
       />
     </DropdownMenuPrimitive.Portal>
@@ -196,7 +240,7 @@ function DropdownMenuSubTrigger({
       data-slot="dropdown-menu-sub-trigger"
       data-inset={inset}
       className={cn(
-        "focus:bg-accent focus:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground gap-2 rounded-sm px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 flex cursor-default items-center outline-hidden select-none data-[inset]:pl-8 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+        "focus:bg-accent focus:text-accent-foreground data-open:bg-accent data-open:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 gap-2 rounded-sm px-2 py-1.5 text-sm [&_svg:not([class*='size-'])]:size-4 flex cursor-default items-center outline-hidden select-none data-[inset]:pl-8 [&_svg]:pointer-events-none [&_svg]:shrink-0",
         className,
       )}
       {...props}
@@ -211,6 +255,7 @@ function DropdownMenuSubContent({
   className,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubContent>) {
+  const ownerProps = useFloatingLayerOwnerProps();
   return (
     <DropdownMenuPrimitive.SubContent
       data-slot="dropdown-menu-sub-content"
@@ -218,6 +263,7 @@ function DropdownMenuSubContent({
         'data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 ring-foreground/10 bg-popover text-popover-foreground min-w-[96px] rounded-md p-1 shadow-lg ring-1 duration-100 z-50 origin-(--radix-dropdown-menu-content-transform-origin) overflow-hidden',
         className,
       )}
+      {...ownerProps}
       {...props}
     />
   );

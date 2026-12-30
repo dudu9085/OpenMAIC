@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildFirstTaskWorkspaceOrientationBlock,
-  buildInstructorRuntimeBrief,
+  buildInstructorPrompt,
   buildPriorSubmissionsBlock,
   buildScaffoldStateLine,
   buildScenarioAwarenessBlock,
@@ -20,7 +20,7 @@ import {
   microtaskEngagement,
   milestoneSynthesisSatisfied,
   recordEvent,
-} from '@/lib/pbl/v2/operations/engagement';
+} from '@/lib/pbl/v2/operations/kernel/engagement';
 import type { PBLMilestone, PBLProjectV2 } from '@/lib/pbl/v2/types';
 
 const now = '2026-05-29T00:00:00.000Z';
@@ -140,13 +140,27 @@ function makeProject(): PBLProjectV2 {
   };
 }
 
+function renderInstructorContext(
+  project: PBLProjectV2,
+  milestone: PBLMilestone,
+  microtask: PBLMilestone['microtasks'][number],
+) {
+  const { system, state } = buildInstructorPrompt({
+    project,
+    milestone,
+    microtask,
+    phase: 'instructing',
+  });
+  return [system, ...Object.values(state)].join('\n');
+}
+
 describe('PBL v2 — Instructor operating brief', () => {
   it('anchors the instructor in project facts, roadmap, active task, and controls', () => {
     const project = makeProject();
     const activeMilestone = project.milestones[1];
     const activeTask = activeMilestone.microtasks[0];
 
-    const brief = buildInstructorRuntimeBrief(project, activeMilestone, activeTask);
+    const brief = renderInstructorContext(project, activeMilestone, activeTask);
 
     expect(brief).toContain('Build a HashMap Playground');
     expect(brief).toContain('Learn HashMap operations');
@@ -170,7 +184,7 @@ describe('PBL v2 — Instructor operating brief', () => {
     const activeMilestone = project.milestones[1];
     const activeTask = activeMilestone.microtasks[0];
 
-    const brief = buildInstructorRuntimeBrief(project, activeMilestone, activeTask);
+    const brief = renderInstructorContext(project, activeMilestone, activeTask);
 
     expect(brief).toContain('adjust_difficulty');
     expect(brief).toMatch(/EVERY learner message/i);
@@ -183,7 +197,7 @@ describe('PBL v2 — Instructor operating brief', () => {
     const project = makeProject();
     const milestone = project.milestones[1]; // ms-1
     const noSubmissionTask = milestone.microtasks.find((t) => t.id === 'mt-1')!; // 0 submissions
-    const brief = buildInstructorRuntimeBrief(project, milestone, noSubmissionTask);
+    const brief = renderInstructorContext(project, milestone, noSubmissionTask);
 
     expect(brief).toContain('task readiness comes only from work submitted and evaluated');
     expect(brief).toContain('right-side submission panel is REQUIRED');
@@ -199,11 +213,7 @@ describe('PBL v2 — Instructor operating brief', () => {
     const milestoneOrderBefore = project.milestones.map((m) => m.id);
     const taskOrderBefore = project.milestones[1].microtasks.map((t) => t.id);
 
-    buildInstructorRuntimeBrief(
-      project,
-      project.milestones[1],
-      project.milestones[1].microtasks[0],
-    );
+    renderInstructorContext(project, project.milestones[1], project.milestones[1].microtasks[0]);
 
     expect(project.milestones.map((m) => m.id)).toEqual(milestoneOrderBefore);
     expect(project.milestones[1].microtasks.map((t) => t.id)).toEqual(taskOrderBefore);

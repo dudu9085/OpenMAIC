@@ -29,7 +29,9 @@ function run(command, args, options = {}) {
 /** The manifest as the registry will see it, read out of the tarball itself. */
 function packedManifest(tarball) {
   return JSON.parse(
-    execFileSync('tar', ['-xzOf', tarball, 'package/package.json'], { encoding: 'utf8' }),
+    execFileSync('tar', ['-x', '-z', '-O', '-f', tarball, 'package/package.json'], {
+      encoding: 'utf8',
+    }),
   );
 }
 
@@ -151,13 +153,61 @@ import { stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { RUNTIME_DSL_VERSION, validateRuntimeSession } from '@openmaic/dsl';
+import { PROMPT_IDS, buildPrompt } from '@openmaic/generation';
 import { DOCUMENT_PG_SCHEMA } from '@openmaic/storage';
 import { SlideCanvas } from '@openmaic/renderer';
+import { createEditorTransaction as createEditorTransactionFromRoot } from '@openmaic/editor';
+import { createEditorTransaction } from '@openmaic/editor/core';
+import { EMPTY_SELECTION } from '@openmaic/editor/react';
+import { exportPptx, exportClassroomZip } from '@openmaic/exporter';
+import { inlineHtmlAssets } from '@openmaic/exporter/html';
+import JSZip from 'jszip';
+import { EditableSlideCanvasWithUI } from '@openmaic/editor/ui';
 
 assert.equal(typeof RUNTIME_DSL_VERSION, 'string');
 assert.equal(typeof validateRuntimeSession, 'function');
 assert.match(DOCUMENT_PG_SCHEMA, /CREATE TABLE IF NOT EXISTS document_stages/);
 assert.equal(typeof SlideCanvas, 'function');
+assert.equal(typeof createEditorTransactionFromRoot, 'function');
+assert.equal(typeof createEditorTransaction, 'function');
+assert.equal(typeof EMPTY_SELECTION, 'object');
+const deck = await exportPptx([{
+  id: 'slide',
+  viewportSize: 960,
+  viewportRatio: 9 / 16,
+  theme: { fontName: 'Arial', fontColor: '#000000', backgroundColor: '#ffffff', themeColors: ['#000000'] },
+  elements: [{
+    id: 'math', type: 'latex', left: 20, top: 20, width: 200, height: 60,
+    rotate: 0, latex: 'x^2', color: '#000000', fontSize: 24,
+  }],
+}]);
+assert(deck instanceof Blob);
+const slideXml = await (await JSZip.loadAsync(await deck.arrayBuffer()))
+  .file('ppt/slides/slide1.xml').async('string');
+assert(slideXml.includes('<m:oMath>'));
+const classroom = await exportClassroomZip({
+  formatVersion: 1, appVersion: '0.0.0', exportedAt: '2026-12-09T00:00:00.000Z',
+  stage: { name: 'Smoke test', createdAt: 0, updatedAt: 0 },
+  agents: [], scenes: [], mediaIndex: {},
+});
+assert(classroom.size > 0);
+const inlined = await inlineHtmlAssets('<img src="https://example.test/image.png">', {
+  fetchAsset: async () => ({ bytes: Uint8Array.of(1), contentType: 'image/png' }),
+});
+assert(inlined.html.includes('data:image/png;base64,AQ=='));
+
+assert.equal(typeof EditableSlideCanvasWithUI, 'function');
+
+// requirements-to-outlines references three snippets (inside media conditionals),
+// so this asserts the packaged snippets/ directory is present and resolvable, not
+// just templates/: snippet inlining runs before conditional pruning, so a missing
+// snippets/ directory throws here even for pruned blocks.
+const generationPrompt = buildPrompt(PROMPT_IDS.REQUIREMENTS_TO_OUTLINES, { mediaEnabled: true });
+assert(generationPrompt);
+assert(generationPrompt.system.length > 100);
+assert.match(generationPrompt.system, /Content Safety Guidelines for Generation Prompts/);
+assert.doesNotMatch(generationPrompt.system, /\{\{snippet:/);
+assert.doesNotMatch(generationPrompt.user, /\{\{snippet:/);
 
 const importerEntry = fileURLToPath(import.meta.resolve('@openmaic/importer'));
 assert((await stat(importerEntry)).isFile());
@@ -169,6 +219,7 @@ for (const subpath of [
   'document/http',
   'document/pg',
   'runtime/pg',
+  'pg-migrations',
   'server',
   'server/reference',
 ]) {

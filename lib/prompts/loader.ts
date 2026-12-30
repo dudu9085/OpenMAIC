@@ -10,9 +10,20 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { PromptId, LoadedPrompt, SnippetId } from './types';
+import type { PromptId, LoadedPrompt, PromptVariableDefaults, SnippetId } from './types';
 import { createLogger } from '@/lib/logger';
+import {
+  formatOutlineAspectRatios,
+  loadSnippet as loadGenerationSnippet,
+  type SnippetId as GenerationSnippetId,
+} from '@openmaic/generation';
 const log = createLogger('PromptLoader');
+
+/** Values a template variable takes when the caller does not supply one. */
+const PROMPT_VARIABLE_DEFAULTS: PromptVariableDefaults = {
+  // The video instructions snippet lists the aspect ratios the outline may request.
+  'interactive-outlines': { videoAspectRatios: formatOutlineAspectRatios() },
+};
 
 /**
  * Get the prompts directory path
@@ -31,9 +42,9 @@ export function loadSnippet(snippetId: SnippetId): string {
   try {
     return fs.readFileSync(snippetPath, 'utf-8').trim();
   } catch {
-    // Fail loud rather than silently shipping `{{snippet:foo}}` to the LLM.
-    // A missing snippet is always a config/typo bug — surface at load time.
-    throw new Error(`Snippet not found: ${snippetId}`);
+    // App-only templates can reuse package-owned generation snippets without
+    // retaining a second on-disk copy.
+    return loadGenerationSnippet(snippetId as GenerationSnippetId);
   }
 }
 
@@ -117,6 +128,19 @@ export function interpolateVariables(template: string, variables: Record<string,
   });
 }
 
+function applyPromptVariableDefaults(
+  promptId: PromptId,
+  variables: Record<string, unknown>,
+): Record<string, unknown> {
+  const defaults = PROMPT_VARIABLE_DEFAULTS[promptId];
+  if (!defaults) return variables;
+  const resolved = { ...variables };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (resolved[key] === undefined) resolved[key] = value;
+  }
+  return resolved;
+}
+
 /**
  * Build a complete prompt with variables.
  *
@@ -131,15 +155,16 @@ export function buildPrompt(
 ): { system: string; user: string } | null {
   const prompt = loadPrompt(promptId);
   if (!prompt) return null;
+  const resolvedVariables = applyPromptVariableDefaults(promptId, variables);
 
   return {
     system: interpolateVariables(
-      processConditionalBlocks(prompt.systemPrompt, variables),
-      variables,
+      processConditionalBlocks(prompt.systemPrompt, resolvedVariables),
+      resolvedVariables,
     ),
     user: interpolateVariables(
-      processConditionalBlocks(prompt.userPromptTemplate, variables),
-      variables,
+      processConditionalBlocks(prompt.userPromptTemplate, resolvedVariables),
+      resolvedVariables,
     ),
   };
 }

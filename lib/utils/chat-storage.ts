@@ -1,37 +1,58 @@
 /**
  * Chat persistence on the learner RuntimeStore.
  *
- * The legacy Dexie table remains as a one-time migration source. Runtime
- * records are append-only, while the latest session-state record describes
- * the current message window and mutable chat metadata.
+ * Runtime records are append-only, while the latest session-state record
+ * describes the current message window and mutable chat metadata. Legacy chat
+ * rows are migrated only from an injected `legacyStore` (the one-way importer
+ * hands in a read-only one); the regular load and save paths have none.
  */
 
-import type { ChatMessageSkeleton, RuntimeRecord, RuntimeSession } from '@openmaic/dsl';
+import type { RuntimeSession } from '@openmaic/dsl';
 import type { KVStore, RuntimeStore } from '@openmaic/storage';
-import type { UIMessage } from 'ai';
+import { HttpRuntimeStoreError } from '@openmaic/storage/runtime/http';
 import { isEqual } from 'lodash';
 import { nanoid } from 'nanoid';
 
+import { resolveConfiguredLearnerKey } from '@/lib/runtime/config';
 import { getLearnerKey } from '@/lib/runtime/learner-key';
 import { getRuntimeStore } from '@/lib/runtime/store';
-import type { ChatMessageMetadata, ChatSession, SessionStatus } from '@/lib/types/chat';
-import { db, type ChatSessionRecord } from './database';
+import type { ChatSession } from '@/lib/types/chat';
 import {
-  chatStoragePartitionLockName,
-  withChatStorageExclusiveLock,
-  withChatStorageSharedLock,
-} from './chat-storage-lock';
+  buildChatRecordInit,
+  chatRuntimeCandidates,
+  chatRuntimeIdentity,
+  foldRecords,
+  fromLegacyRecords,
+  generationRuntimeSessionId,
+  iso,
+  newestRuntimeCandidate,
+  normalizeSession,
+  planChatSync,
+  scopedChatSave,
+  InvalidChatSaveScopeError,
+  type ChatStorageSnapshot,
+  type ChatMessagePayload,
+  type FoldedChat,
+  type ChatRuntimeCandidate,
+  type ChatRuntimeView,
+  type ChatSessionStatePayload,
+  type LegacyChatConversion,
+  type SkippedLegacyChatRow,
+} from './chat-storage-core';
+import { chatStoragePartitionLockName, withChatStorageSharedLock } from './chat-storage-lock';
 
-const MAX_MESSAGES_PER_SESSION = 200;
-const MAX_RUNTIME_RECORDS_PER_CHAT_SESSION = 256;
-const CHAT_PAYLOAD_VERSION = 1;
-const RUNTIME_GENERATION_SEPARATOR = ':generation:';
 const RESTORE_MARKER_PREFIX = 'chat-restore-marker:';
 const DELETION_MARKER_PREFIX = 'chat-deletion:';
 const CHAT_DELETION_KIND = 'chat-deletion';
+const MAX_CHAT_SYNC_ATTEMPTS = 8;
+const MAX_CHAT_PLAN_STEPS_PER_ATTEMPT = 8;
+const MAX_CHAT_RETRY_DELAY_MS = 500;
+
+const defaultChatSyncSleep: ChatSyncSleep = (milliseconds) =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 interface LegacyChatStore {
-  load(stageId: string): Promise<ChatSession[]>;
+  load(stageId: string): Promise<unknown>;
   clear(stageId: string): Promise<void>;
 }
 
@@ -42,11 +63,11 @@ export interface ChatStorageOptions {
   legacyStore?: LegacyChatStore;
   globalLockHeld?: boolean;
   snapshot?: ChatStorageSnapshot;
+  /** Override retry delays in tests or non-browser runtimes. */
+  sleep?: ChatSyncSleep;
 }
 
-interface ChatStorageRestoreOptions extends ChatStorageOptions {
-  rollbackLegacyRows?: () => Promise<void>;
-}
+export type ChatSyncSleep = (milliseconds: number) => Promise<void>;
 
 export interface ChatStorageReadOptions extends ChatStorageOptions {
   fallbackToLegacyOnError?: boolean;
@@ -54,77 +75,27 @@ export interface ChatStorageReadOptions extends ChatStorageOptions {
   onSnapshot?: (snapshot: ChatStorageSnapshot) => void;
 }
 
-export interface ChatStorageSnapshot {
-  sessions: ChatSession[];
-  /** `undefined` means the runtime generation could not be read authoritatively. */
-  restoreMarker?: string | null;
-}
+export * from './chat-storage-core';
 
-interface ChatMessagePayload extends ChatMessageSkeleton {
-  kind: 'chat_message';
-  payloadVersion: typeof CHAT_PAYLOAD_VERSION;
-  message: UIMessage<ChatMessageMetadata>;
-  sessionUpdatedAt: number;
-}
-
-interface ChatSessionStatePayload extends ChatMessageSkeleton {
-  kind: 'chat_session_state';
-  payloadVersion: typeof CHAT_PAYLOAD_VERSION;
-  chatSessionId: string;
-  type: ChatSession['type'];
-  title: string;
-  status: SessionStatus;
-  config: ChatSession['config'];
-  toolCalls: ChatSession['toolCalls'];
-  messageIds: string[];
-  createdAt: number;
-  updatedAt: number;
-  sceneId?: string;
-  lastActionIndex?: number;
-}
-
-interface FoldedChat {
-  session?: ChatSession;
-  messages: Map<string, ChatMessagePayload>;
-  state?: ChatSessionStatePayload;
-}
-
-interface ChatRuntimeView {
-  runtimeSession: RuntimeSession;
-  records: RuntimeRecord[];
-  folded: FoldedChat;
-}
-
-interface ChatRuntimeCandidate extends ChatRuntimeView {
-  baseRuntimeId: string;
-  generation: number;
-}
-
-const dexieLegacyStore: LegacyChatStore = {
-  async load(stageId) {
-    const staged = await db.chatRestoreStaging.where('stageId').equals(stageId).sortBy('createdAt');
-    const records =
-      staged.length > 0
-        ? staged
-        : await db.chatSessions.where('stageId').equals(stageId).sortBy('createdAt');
-    return records.map(fromLegacyRecord);
-  },
-  async clear(stageId) {
-    await db.transaction('rw', [db.chatSessions, db.chatRestoreStaging], async () => {
-      await db.chatSessions.where('stageId').equals(stageId).delete();
-      await db.chatRestoreStaging.where('stageId').equals(stageId).delete();
-    });
-  },
+/** The regular paths' legacy source: none. */
+const noLegacyStore: LegacyChatStore = {
+  load: async () => [],
+  clear: async () => undefined,
 };
 
 // Stage saves are debounced but can overlap. Keep each RuntimeStore partition
-// sequential locally. The shared legacy table requires Web Locks across realms;
-// injected legacy stores retain the isolated generation fallback used by
-// concurrency tests and non-browser adapters.
+// sequential locally, and across realms with Web Locks when the browser has
+// them. Without Web Locks (any non-secure context, such as plain HTTP on a LAN
+// or VPN address) every path uses isolated generations instead.
 const storeQueues = new WeakMap<RuntimeStore, Map<string, Promise<void>>>();
 const observedChatSessionIds = new WeakMap<RuntimeStore, Map<string, Set<string>>>();
 const observedChatSessions = new WeakMap<RuntimeStore, Map<string, Map<string, ChatSession>>>();
+const skippedLegacyRowsByPartition = new WeakMap<
+  RuntimeStore,
+  Map<string, readonly SkippedLegacyChatRow[]>
+>();
 
+/** @deprecated No longer thrown: chat storage degrades to isolated generations without Web Locks. */
 export class ChatStorageLockUnavailableError extends Error {}
 export class ChatStorageSnapshotInvalidatedByRestoreError extends Error {}
 export class ChatStorageSnapshotInvalidatedByDeletionError extends Error {}
@@ -162,6 +133,30 @@ function rememberObservedSessions(
   );
 }
 
+function skippedLegacyRows(
+  store: RuntimeStore,
+  key: string,
+): readonly SkippedLegacyChatRow[] | undefined {
+  return skippedLegacyRowsByPartition.get(store)?.get(key);
+}
+
+function rememberSkippedLegacyRows(
+  store: RuntimeStore,
+  key: string,
+  rows: readonly SkippedLegacyChatRow[],
+): void {
+  const partitions = skippedLegacyRowsByPartition.get(store);
+  if (rows.length === 0) {
+    partitions?.delete(key);
+    return;
+  }
+  if (partitions) {
+    partitions.set(key, rows);
+    return;
+  }
+  skippedLegacyRowsByPartition.set(store, new Map([[key, rows]]));
+}
+
 function matchesObservedSessions(
   store: RuntimeStore,
   key: string,
@@ -185,21 +180,20 @@ function matchesSnapshot(snapshot: ChatStorageSnapshot, sessions: readonly ChatS
   return sessions.every((session) => isEqual(baseline.get(session.id), normalizeSession(session)));
 }
 
-function reportSnapshot(
-  options: ChatStorageReadOptions,
-  sessions: readonly ChatSession[],
-  restoreMarker: string | null | undefined,
-): void {
-  options.onSnapshot?.({
-    sessions: structuredClone([...sessions]),
-    restoreMarker,
-  });
+let lockFreeNoticeShown = false;
+
+function noteLockFreeChatStorage(): void {
+  if (lockFreeNoticeShown || typeof window === 'undefined') return;
+  lockFreeNoticeShown = true;
+  console.info(
+    '[ChatStorage] Web Locks are unavailable on this page (not a secure context), so chat ' +
+      'history is saved without cross-tab locking. Serve OpenMAIC over HTTPS or localhost to enable it.',
+  );
 }
 
 function withPartitionLocks<T>(
   crossRealmKey: string,
   key: string,
-  requiresCrossRealmLock: boolean,
   work: (isolatedWrites: boolean) => Promise<T>,
 ): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.locks) {
@@ -212,11 +206,11 @@ function withPartitionLocks<T>(
         ) as unknown as Promise<T>,
     ) as unknown as Promise<T>;
   }
-  if (requiresCrossRealmLock) {
-    throw new ChatStorageLockUnavailableError(
-      'Chat storage requires the Web Locks API in this browser',
-    );
-  }
+  // Web Locks exist only in secure contexts. Isolated writes are safe across
+  // realms without a shared mutex: each save lands as a fresh generation and
+  // retires only older ones. Two tabs editing the same chat still resolve
+  // last-writer-wins per chat session, as they do under the lock.
+  noteLockFreeChatStorage();
   return work(true);
 }
 
@@ -224,7 +218,6 @@ function enqueue<T>(
   store: RuntimeStore,
   key: string,
   crossRealmKey: string,
-  requiresCrossRealmLock: boolean,
   work: (isolatedWrites: boolean) => Promise<T>,
   globalLockHeld = false,
 ): Promise<T> {
@@ -235,7 +228,7 @@ function enqueue<T>(
       storeQueues.set(store, queues);
     }
     const previous = queues.get(key) ?? Promise.resolve();
-    const run = () => withPartitionLocks(crossRealmKey, key, requiresCrossRealmLock, work);
+    const run = () => withPartitionLocks(crossRealmKey, key, work);
     const current = previous.catch(() => undefined).then(run);
     const settled = current.then(
       () => undefined,
@@ -255,57 +248,26 @@ function enqueue<T>(
   return globalLockHeld ? enqueueInGlobalEpoch() : withChatStorageSharedLock(enqueueInGlobalEpoch);
 }
 
+// Asked anew each time: a save that waited its turn checks that it still is the
+// same learner's.
+async function chatLearnerKey(options: ChatStorageOptions): Promise<string> {
+  if (options.learnerKey !== undefined) return options.learnerKey;
+  if (options.kv) return getLearnerKey(options.kv);
+  return resolveConfiguredLearnerKey() ?? getLearnerKey();
+}
+
 async function context(options: ChatStorageOptions): Promise<{
   store: RuntimeStore;
   learnerKey: string;
   legacyStore: LegacyChatStore;
-  requiresCrossRealmLock: boolean;
+  sleep: ChatSyncSleep;
 }> {
-  const legacyStore = options.legacyStore ?? dexieLegacyStore;
   return {
     store: options.store ?? getRuntimeStore(),
-    learnerKey: options.learnerKey ?? (await getLearnerKey(options.kv)),
-    legacyStore,
-    requiresCrossRealmLock: legacyStore === dexieLegacyStore,
+    learnerKey: await chatLearnerKey(options),
+    legacyStore: options.legacyStore ?? noLegacyStore,
+    sleep: options.sleep ?? defaultChatSyncSleep,
   };
-}
-
-function fromLegacyRecord(record: ChatSessionRecord): ChatSession {
-  return {
-    id: record.id,
-    type: record.type,
-    title: record.title,
-    status: record.status,
-    messages: record.messages as UIMessage<ChatMessageMetadata>[],
-    config: record.config,
-    toolCalls: record.toolCalls,
-    pendingToolCalls: record.pendingToolCalls,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    sceneId: record.sceneId,
-    lastActionIndex: record.lastActionIndex,
-  };
-}
-
-function normalizeSession(session: ChatSession): ChatSession {
-  return {
-    ...session,
-    status: session.status === 'active' ? 'interrupted' : session.status,
-    messages: session.messages.slice(-MAX_MESSAGES_PER_SESSION),
-    pendingToolCalls: [],
-  };
-}
-
-function runtimeSessionId(stageId: string, learnerKey: string, chatSessionId: string): string {
-  return `chat:${encodeURIComponent(stageId)}:${encodeURIComponent(learnerKey)}:${encodeURIComponent(chatSessionId)}`;
-}
-
-function generationRuntimeSessionId(
-  baseRuntimeId: string,
-  generation: number,
-  writerToken?: string,
-): string {
-  return `${baseRuntimeId}${RUNTIME_GENERATION_SEPARATOR}${generation}${writerToken ? `:${writerToken}` : ''}`;
 }
 
 function restoreMarkerPrefix(stageId: string): string {
@@ -320,11 +282,11 @@ function deletionMarkerId(stageId: string, learnerKey: string, chatSessionId: st
   return `${deletionMarkerPrefix(stageId)}${encodeURIComponent(chatSessionId)}:${encodeURIComponent(learnerKey)}`;
 }
 
-function deletionMarkerChatId(view: ChatRuntimeView, stageId: string): string | undefined {
-  if (view.runtimeSession.kind !== CHAT_DELETION_KIND) return undefined;
+function deletionMarkerChatId(runtimeSession: RuntimeSession, stageId: string): string | undefined {
+  if (runtimeSession.kind !== CHAT_DELETION_KIND) return undefined;
   const prefix = deletionMarkerPrefix(stageId);
-  if (!view.runtimeSession.id.startsWith(prefix)) return undefined;
-  const encodedChatId = view.runtimeSession.id.slice(prefix.length).split(':', 1)[0];
+  if (!runtimeSession.id.startsWith(prefix)) return undefined;
+  const encodedChatId = runtimeSession.id.slice(prefix.length).split(':', 1)[0];
   if (!encodedChatId) return undefined;
   try {
     return decodeURIComponent(encodedChatId);
@@ -339,7 +301,7 @@ function deletionMarkersByChatId(
 ): Map<string, ChatRuntimeView[]> {
   const markers = new Map<string, ChatRuntimeView[]>();
   for (const view of views) {
-    const chatSessionId = deletionMarkerChatId(view, stageId);
+    const chatSessionId = deletionMarkerChatId(view.runtimeSession, stageId);
     if (!chatSessionId) continue;
     const current = markers.get(chatSessionId) ?? [];
     current.push(view);
@@ -440,178 +402,6 @@ async function finalizeRestoreMarker(store: RuntimeStore, marker: RuntimeSession
   }
 }
 
-function chatRuntimeIdentity(
-  runtimeId: string,
-  stageId: string,
-  chatSessionId: string,
-): { baseRuntimeId: string; generation: number } | undefined {
-  const markerIndex = runtimeId.lastIndexOf(RUNTIME_GENERATION_SEPARATOR);
-  let baseRuntimeId = runtimeId;
-  let generation = 0;
-  if (markerIndex >= 0) {
-    baseRuntimeId = runtimeId.slice(0, markerIndex);
-    const rawIdentity = runtimeId.slice(markerIndex + RUNTIME_GENERATION_SEPARATOR.length);
-    const [rawGeneration, writerToken, ...extra] = rawIdentity.split(':');
-    if (!/^[1-9]\d*$/.test(rawGeneration)) return undefined;
-    if (extra.length > 0 || (writerToken !== undefined && !/^[\w-]+$/.test(writerToken))) {
-      return undefined;
-    }
-    generation = Number(rawGeneration);
-    if (!Number.isSafeInteger(generation)) return undefined;
-  }
-  if (
-    !baseRuntimeId.startsWith(`chat:${encodeURIComponent(stageId)}:`) ||
-    !baseRuntimeId.endsWith(`:${encodeURIComponent(chatSessionId)}`)
-  ) {
-    return undefined;
-  }
-  return { baseRuntimeId, generation };
-}
-
-function iso(epochMs: number): string {
-  return new Date(epochMs).toISOString();
-}
-
-function messageContent(message: UIMessage<ChatMessageMetadata>): string {
-  return message.parts
-    .filter(
-      (part): part is Extract<(typeof message.parts)[number], { type: 'text' }> =>
-        part.type === 'text',
-    )
-    .map((part) => part.text)
-    .join('');
-}
-
-function messagePayload(
-  message: UIMessage<ChatMessageMetadata>,
-  sessionUpdatedAt: number,
-): ChatMessagePayload {
-  return {
-    kind: 'chat_message',
-    payloadVersion: CHAT_PAYLOAD_VERSION,
-    role: message.role,
-    content: messageContent(message),
-    message,
-    sessionUpdatedAt,
-  };
-}
-
-function statePayload(session: ChatSession): ChatSessionStatePayload {
-  return {
-    kind: 'chat_session_state',
-    payloadVersion: CHAT_PAYLOAD_VERSION,
-    role: 'system',
-    content: session.title,
-    chatSessionId: session.id,
-    type: session.type,
-    title: session.title,
-    status: session.status,
-    config: session.config,
-    toolCalls: session.toolCalls,
-    messageIds: session.messages.map((message) => message.id),
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-    ...(session.sceneId === undefined ? {} : { sceneId: session.sceneId }),
-    ...(session.lastActionIndex === undefined ? {} : { lastActionIndex: session.lastActionIndex }),
-  };
-}
-
-function isMessagePayload(payload: unknown): payload is ChatMessagePayload {
-  const candidate = payload as Partial<ChatMessagePayload> | null;
-  return (
-    candidate?.kind === 'chat_message' &&
-    candidate.payloadVersion === CHAT_PAYLOAD_VERSION &&
-    typeof candidate.message?.id === 'string' &&
-    (candidate.message.role === 'user' ||
-      candidate.message.role === 'assistant' ||
-      candidate.message.role === 'system') &&
-    Array.isArray(candidate.message.parts) &&
-    typeof candidate.sessionUpdatedAt === 'number' &&
-    Number.isFinite(candidate.sessionUpdatedAt)
-  );
-}
-
-function isStatePayload(payload: unknown): payload is ChatSessionStatePayload {
-  const candidate = payload as Partial<ChatSessionStatePayload> | null;
-  return (
-    candidate?.kind === 'chat_session_state' &&
-    candidate.payloadVersion === CHAT_PAYLOAD_VERSION &&
-    typeof candidate.chatSessionId === 'string' &&
-    (candidate.type === 'qa' || candidate.type === 'discussion' || candidate.type === 'lecture') &&
-    typeof candidate.title === 'string' &&
-    (candidate.status === 'idle' ||
-      candidate.status === 'active' ||
-      candidate.status === 'interrupted' ||
-      candidate.status === 'completed' ||
-      candidate.status === 'error') &&
-    typeof candidate.config === 'object' &&
-    candidate.config !== null &&
-    Array.isArray(candidate.toolCalls) &&
-    Array.isArray(candidate.messageIds) &&
-    candidate.messageIds.every((id) => typeof id === 'string') &&
-    typeof candidate.createdAt === 'number' &&
-    Number.isFinite(candidate.createdAt) &&
-    typeof candidate.updatedAt === 'number' &&
-    Number.isFinite(candidate.updatedAt) &&
-    (candidate.sceneId === undefined || typeof candidate.sceneId === 'string') &&
-    (candidate.lastActionIndex === undefined ||
-      (typeof candidate.lastActionIndex === 'number' && Number.isFinite(candidate.lastActionIndex)))
-  );
-}
-
-function foldRecords(records: RuntimeRecord[]): FoldedChat {
-  const messages = new Map<string, ChatMessagePayload>();
-  const messageSeqs = new Map<string, number>();
-  let state: ChatSessionStatePayload | undefined;
-  let stateSeq = -1;
-  for (const record of records) {
-    if (isMessagePayload(record.payload)) {
-      const id = record.payload.message.id;
-      const current = messages.get(id);
-      if (
-        !current ||
-        record.payload.sessionUpdatedAt > current.sessionUpdatedAt ||
-        (record.payload.sessionUpdatedAt === current.sessionUpdatedAt &&
-          record.seq > (messageSeqs.get(id) ?? -1))
-      ) {
-        messages.set(id, record.payload);
-        messageSeqs.set(id, record.seq);
-      }
-    }
-    if (
-      isStatePayload(record.payload) &&
-      (!state ||
-        record.payload.updatedAt > state.updatedAt ||
-        (record.payload.updatedAt === state.updatedAt && record.seq > stateSeq))
-    ) {
-      state = record.payload;
-      stateSeq = record.seq;
-    }
-  }
-  if (!state) return { messages };
-  return {
-    messages,
-    state,
-    session: {
-      id: state.chatSessionId,
-      type: state.type,
-      title: state.title,
-      status: state.status,
-      messages: state.messageIds.flatMap((id) => {
-        const payload = messages.get(id);
-        return payload ? [payload.message] : [];
-      }),
-      config: state.config,
-      toolCalls: state.toolCalls,
-      pendingToolCalls: [],
-      createdAt: state.createdAt,
-      updatedAt: state.updatedAt,
-      sceneId: state.sceneId,
-      lastActionIndex: state.lastActionIndex,
-    },
-  };
-}
-
 function matchesChatPartition(
   session: RuntimeSession,
   id: string,
@@ -653,7 +443,11 @@ async function ensureDeletionMarker(
   chatSessionId: string,
   existingMarkers: readonly ChatRuntimeView[],
 ): Promise<void> {
-  if (existingMarkers.some((view) => deletionMarkerChatId(view, stageId) === chatSessionId)) {
+  if (
+    existingMarkers.some(
+      (view) => deletionMarkerChatId(view.runtimeSession, stageId) === chatSessionId,
+    )
+  ) {
     return;
   }
   const id = deletionMarkerId(stageId, learnerKey, chatSessionId);
@@ -681,77 +475,67 @@ async function ensureDeletionMarker(
   }
 }
 
-function changesForSession(
-  normalized: ChatSession,
-  folded: FoldedChat,
-): {
-  nextState: ChatSessionStatePayload;
-  changedMessages: UIMessage<ChatMessageMetadata>[];
-  stateChanged: boolean;
-} {
-  const nextState = statePayload(normalized);
-  return {
-    nextState,
-    changedMessages: normalized.messages.filter((message) => {
-      const current = folded.messages.get(message.id);
-      return !current || !isEqual(current.message, message);
-    }),
-    stateChanged: !folded.state || !isEqual(folded.state, nextState),
-  };
-}
+type ChatTargets = ReadonlyMap<string, ChatSession['type']>;
 
 async function runtimeViews(
   store: RuntimeStore,
   stageId: string,
   learnerKey: string,
+  target?: string | ChatTargets,
 ): Promise<ChatRuntimeView[]> {
-  const sessions = (await store.listSessions(stageId, learnerKey)).filter(
-    (session) => session.kind === 'chat' || session.kind === CHAT_DELETION_KIND,
-  );
+  const sessions = (await store.listSessions(stageId, learnerKey)).filter((session) => {
+    if (session.kind !== 'chat' && session.kind !== CHAT_DELETION_KIND) return false;
+    if (target === undefined) return true;
+    if (typeof target === 'string') return !!chatRuntimeIdentity(session.id, stageId, target);
+    if (session.id.startsWith(restoreMarkerPrefix(stageId))) return true;
+    const deleted = deletionMarkerChatId(session, stageId);
+    if (deleted !== undefined) return target.has(deleted);
+    for (const id of target.keys()) {
+      if (chatRuntimeIdentity(session.id, stageId, id)) return true;
+    }
+    return false;
+  });
   return Promise.all(
     sessions.map(async (runtimeSession) => {
       const records = await store.listRecords(runtimeSession.id);
-      return { runtimeSession, records, folded: foldRecords(records) };
+      const folded = foldRecords(records);
+      if (
+        typeof target === 'object' &&
+        folded.session &&
+        (target.get(folded.session.id) !== folded.session.type ||
+          !chatRuntimeIdentity(runtimeSession.id, stageId, folded.session.id))
+      ) {
+        throw new InvalidChatSaveScopeError('Stored chat does not match the requested scope');
+      }
+      return { runtimeSession, records, folded };
     }),
   );
 }
 
-function chatRuntimeCandidates(
-  views: ChatRuntimeView[],
+/**
+ * Re-read the views of one chat session after a write.
+ *
+ * A save refreshes its views after every write it makes. Reading every other
+ * chat session's records for that refresh cannot change the plan for this
+ * session, because planChatSync only looks at this chat's runtime candidates.
+ * On the HTTP store each of those reads is a GET per session, so a single
+ * autosave turns into a burst of record requests for unrelated chats.
+ * Views from 'previous' that do not belong to this chat are kept as they are.
+ */
+async function refreshRuntimeViews(
+  store: RuntimeStore,
   stageId: string,
+  learnerKey: string,
   chatSessionId: string,
-): ChatRuntimeCandidate[] {
-  return views.flatMap((view) => {
-    const identity = chatRuntimeIdentity(view.runtimeSession.id, stageId, chatSessionId);
-    return identity ? [{ ...view, ...identity }] : [];
-  });
-}
-
-function newestRuntimeCandidate(
-  candidates: ChatRuntimeCandidate[],
-): ChatRuntimeCandidate | undefined {
-  return [...candidates].sort((left, right) => {
-    const leftUpdatedAt = left.folded.state?.updatedAt ?? Number.NEGATIVE_INFINITY;
-    const rightUpdatedAt = right.folded.state?.updatedAt ?? Number.NEGATIVE_INFINITY;
-    if (leftUpdatedAt !== rightUpdatedAt) return rightUpdatedAt - leftUpdatedAt;
-    if (left.generation !== right.generation) return right.generation - left.generation;
-    return right.runtimeSession.id.localeCompare(left.runtimeSession.id);
-  })[0];
-}
-
-function highestGeneration(
-  candidates: ChatRuntimeCandidate[],
-  baseRuntimeId: string,
-): ChatRuntimeCandidate | undefined {
-  return candidates
-    .filter((candidate) => candidate.baseRuntimeId === baseRuntimeId)
-    .sort((left, right) => {
-      if (left.generation !== right.generation) return right.generation - left.generation;
-      const leftUpdatedAt = left.folded.state?.updatedAt ?? Number.NEGATIVE_INFINITY;
-      const rightUpdatedAt = right.folded.state?.updatedAt ?? Number.NEGATIVE_INFINITY;
-      if (leftUpdatedAt !== rightUpdatedAt) return rightUpdatedAt - leftUpdatedAt;
-      return right.runtimeSession.id.localeCompare(left.runtimeSession.id);
-    })[0];
+  previous: ChatRuntimeView[],
+): Promise<ChatRuntimeView[]> {
+  const refreshed = await runtimeViews(store, stageId, learnerKey, chatSessionId);
+  return [
+    ...previous.filter(
+      (view) => chatRuntimeIdentity(view.runtimeSession.id, stageId, chatSessionId) === undefined,
+    ),
+    ...refreshed,
+  ];
 }
 
 async function appendPayload(
@@ -761,17 +545,56 @@ async function appendPayload(
   session: ChatSession,
   suffix: string,
 ): Promise<void> {
-  const actionIndex = session.lastActionIndex;
-  await store.appendRecord({
-    id: `${runtimeId}:${suffix}:${session.updatedAt}`,
-    sessionId: runtimeId,
-    createdAt: iso(session.updatedAt),
-    sceneId: session.sceneId,
-    ...(Number.isInteger(actionIndex) && actionIndex !== undefined && actionIndex >= 0
-      ? { actionIndex }
-      : {}),
-    payload,
-  });
+  await store.appendRecord(buildChatRecordInit(runtimeId, payload, session, suffix));
+}
+
+function isInactiveSessionAppendError(error: HttpRuntimeStoreError): boolean {
+  if (error.code !== 'VALIDATION_FAILED') {
+    return false;
+  }
+  return (
+    (error.message.includes('cannot append to session ') &&
+      error.message.includes('records may only be appended to an active session')) ||
+    (error.message.includes(' is no longer active; ') &&
+      error.message.includes('its current status is'))
+  );
+}
+
+function isDeterministicChatSyncFailure(error: unknown): error is HttpRuntimeStoreError {
+  return (
+    error instanceof HttpRuntimeStoreError &&
+    !isInactiveSessionAppendError(error) &&
+    (error.status === 400 ||
+      error.status === 401 ||
+      error.status === 403 ||
+      error.status === 413 ||
+      error.code === 'VALIDATION_FAILED' ||
+      (error.status === 409 && error.code === 'FUTURE_VERSION'))
+  );
+}
+
+function normalizeLegacyConversion(records: unknown): LegacyChatConversion {
+  return fromLegacyRecords(records);
+}
+
+function legacyRowLabels(rows: readonly SkippedLegacyChatRow[]): string {
+  return rows
+    .map((row) => (row.id === undefined ? `index ${row.index}` : JSON.stringify(row.id)))
+    .join(', ');
+}
+
+function warnSkippedLegacyRows(stageId: string, rows: readonly SkippedLegacyChatRow[]): void {
+  if (rows.length === 0) return;
+  console.warn(
+    `Skipped malformed legacy chat rows for stage ${JSON.stringify(stageId)}; retaining the legacy source: ${legacyRowLabels(rows)}`,
+  );
+}
+
+function chatSyncValidationError(sessionId: string, error: HttpRuntimeStoreError): Error {
+  return new Error(
+    `Chat sync rejected for session ${JSON.stringify(sessionId)}: ${error.code} (HTTP ${error.status}): ${error.message}`,
+    { cause: error },
+  );
 }
 
 async function completeRuntimeCandidate(
@@ -813,7 +636,7 @@ async function retireRuntimeCandidates(
   if (!successorIdentity) {
     throw new Error(`Invalid chat runtime successor ${JSON.stringify(successorRuntimeId)}`);
   }
-  const currentViews = await runtimeViews(store, stageId, learnerKey);
+  const currentViews = await runtimeViews(store, stageId, learnerKey, successor.id);
   await Promise.all(
     currentViews.flatMap((view) => {
       if (!ids.has(view.runtimeSession.id) || view.runtimeSession.status !== 'completed') return [];
@@ -843,247 +666,220 @@ async function syncOne(
   existingViews: ChatRuntimeView[],
   isolatedWrites: boolean,
   observed: ChatSession | undefined,
+  sleep: ChatSyncSleep,
 ): Promise<string> {
   let desired = normalizeSession(session);
   let views = existingViews;
   let retryError: unknown;
+  let backoffBeforeAttempt = false;
+  let refreshBeforeAttempt = false;
 
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const candidates = chatRuntimeCandidates(views, stageId, desired.id);
-    const source = newestRuntimeCandidate(candidates);
-    if (source?.folded.session && source.folded.session.updatedAt > desired.updatedAt) {
-      const localEditAdvanced =
-        observed !== undefined &&
-        desired.updatedAt > observed.updatedAt &&
-        !isEqual(desired, observed);
-      desired = localEditAdvanced
-        ? { ...desired, updatedAt: source.folded.session.updatedAt + 1 }
-        : source.folded.session;
+  retryLoop: for (let attempt = 0; attempt < MAX_CHAT_SYNC_ATTEMPTS; attempt += 1) {
+    if (backoffBeforeAttempt) {
+      await sleep(Math.min(100 * 2 ** Math.max(0, attempt - 1), MAX_CHAT_RETRY_DELAY_MS));
+      backoffBeforeAttempt = false;
     }
+    if (refreshBeforeAttempt) {
+      views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+      refreshBeforeAttempt = false;
+    }
+    let reconcileSource = true;
+    for (let planStep = 0; planStep < MAX_CHAT_PLAN_STEPS_PER_ATTEMPT; planStep += 1) {
+      const candidates = chatRuntimeCandidates(views, stageId, desired.id);
+      const source = newestRuntimeCandidate(candidates);
+      if (
+        reconcileSource &&
+        source?.folded.session &&
+        source.folded.session.updatedAt > desired.updatedAt
+      ) {
+        const localEditAdvanced =
+          observed !== undefined &&
+          desired.updatedAt > observed.updatedAt &&
+          !isEqual(desired, observed);
+        desired = localEditAdvanced
+          ? { ...desired, updatedAt: source.folded.session.updatedAt + 1 }
+          : source.folded.session;
+      }
 
-    const baseRuntimeId =
-      source?.baseRuntimeId ?? runtimeSessionId(stageId, learnerKey, desired.id);
-    let destination = highestGeneration(candidates, baseRuntimeId);
-    if (isolatedWrites) {
-      // A unique generation is safe across realms without a shared mutex:
-      // every writer stores at most the normalized 200 messages plus state.
-      const folded = destination?.folded ?? { messages: new Map<string, ChatMessagePayload>() };
-      const changes = changesForSession(desired, folded);
-      const appendCount = changes.changedMessages.length + (changes.stateChanged ? 1 : 0);
-      if (destination && appendCount === 0) {
-        const destinationId = destination.runtimeSession.id;
-        if (desired.status === 'completed' && destination.runtimeSession.status !== 'completed') {
-          if (!(await completeRuntimeCandidate(store, destination, desired))) {
-            views = await runtimeViews(store, stageId, learnerKey);
-            continue;
-          }
+      const plan = planChatSync({ session: desired, stageId, learnerKey, isolatedWrites }, views);
+
+      if (plan.kind === 'create-session') {
+        const runtimeSession = await createOrGetRuntimeSession(store, plan.init);
+        const records = await store.listRecords(runtimeSession.id);
+        views = [
+          ...views.filter((view) => view.runtimeSession.id !== runtimeSession.id),
+          { runtimeSession, records, folded: foldRecords(records) },
+        ];
+        // The original single-pass branch did not re-resolve a raced session's
+        // logical source after createOrGet; preserve that conflict behavior.
+        reconcileSource = false;
+        continue;
+      }
+
+      if (plan.kind === 'reuse-isolated') {
+        const destinationId = plan.destination.runtimeSession.id;
+        if (
+          plan.completeDestination &&
+          !(await completeRuntimeCandidate(store, plan.destination, desired))
+        ) {
+          views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+          continue retryLoop;
         }
-        const retired = candidates.filter(
-          (candidate) => candidate.runtimeSession.id !== destinationId,
-        );
         const completed = await Promise.all(
-          retired.map((candidate) => completeRuntimeCandidate(store, candidate, desired)),
+          plan.retired.map((candidate) => completeRuntimeCandidate(store, candidate, desired)),
         );
         if (completed.some((candidate) => !candidate)) {
-          views = await runtimeViews(store, stageId, learnerKey);
-          continue;
+          views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+          continue retryLoop;
         }
         await retireRuntimeCandidates(
           store,
           stageId,
           learnerKey,
-          retired.map((candidate) => candidate.runtimeSession.id),
+          plan.retired.map((candidate) => candidate.runtimeSession.id),
           desired,
           destinationId,
         );
         return destinationId;
       }
 
-      const generation = Math.max(0, ...candidates.map((candidate) => candidate.generation)) + 1;
-      const runtimeId = generationRuntimeSessionId(baseRuntimeId, generation, nanoid());
-      try {
-        await Promise.all(
-          candidates.map((candidate) => completeRuntimeCandidate(store, candidate, desired)),
-        );
-        let runtimeSession = await createOrGetRuntimeSession(store, {
-          id: runtimeId,
-          kind: 'chat',
-          stageId,
-          learnerKey,
-          status: 'active',
-          createdAt: iso(desired.createdAt),
-          updatedAt: iso(desired.updatedAt),
-        });
-        for (const message of desired.messages) {
-          await appendPayload(
-            store,
-            runtimeId,
-            messagePayload(message, desired.updatedAt),
-            desired,
-            `message:${encodeURIComponent(message.id)}`,
+      if (plan.kind === 'replace-isolated') {
+        // A unique generation is safe across realms without a shared mutex:
+        // every writer stores at most the normalized 200 messages plus state.
+        const runtimeId = generationRuntimeSessionId(plan.baseRuntimeId, plan.generation, nanoid());
+        try {
+          await Promise.all(
+            plan.candidates.map((candidate) => completeRuntimeCandidate(store, candidate, desired)),
           );
+          let runtimeSession = await createOrGetRuntimeSession(store, {
+            id: runtimeId,
+            kind: 'chat',
+            stageId,
+            learnerKey,
+            status: 'active',
+            createdAt: iso(desired.createdAt),
+            updatedAt: iso(desired.updatedAt),
+          });
+          for (const append of plan.appends) {
+            await appendPayload(store, runtimeId, append.payload, desired, append.suffix);
+          }
+          if (plan.finalStatus) {
+            await store.setSessionStatus(runtimeId, plan.finalStatus, iso(desired.updatedAt));
+            runtimeSession = { ...runtimeSession, status: plan.finalStatus };
+          }
+          await retireRuntimeCandidates(
+            store,
+            stageId,
+            learnerKey,
+            plan.candidates.map((candidate) => candidate.runtimeSession.id),
+            desired,
+            runtimeId,
+          );
+          return runtimeSession.id;
+        } catch (error) {
+          retryError = error;
+          try {
+            await store.deleteSession(runtimeId);
+            views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+          } catch {
+            throw error;
+          }
+          if (isDeterministicChatSyncFailure(error)) {
+            throw chatSyncValidationError(desired.id, error);
+          }
+          backoffBeforeAttempt = true;
+          continue retryLoop;
         }
-        await appendPayload(store, runtimeId, statePayload(desired), desired, 'state');
-        if (desired.status === 'completed') {
-          await store.setSessionStatus(runtimeId, 'completed', iso(desired.updatedAt));
-          runtimeSession = { ...runtimeSession, status: 'completed' };
+      }
+
+      if (plan.kind === 'complete-and-refresh') {
+        await completeRuntimeCandidate(store, plan.destination, desired);
+        views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+        continue retryLoop;
+      }
+
+      if (plan.kind === 'start-generation') {
+        await createOrGetRuntimeSession(store, plan.init);
+        views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+        continue retryLoop;
+      }
+
+      const destination = plan.destination;
+      const runtimeId = destination.runtimeSession.id;
+      try {
+        if (plan.preStatus) {
+          await store.setSessionStatus(runtimeId, plan.preStatus, iso(desired.updatedAt));
         }
-        await retireRuntimeCandidates(
-          store,
-          stageId,
-          learnerKey,
-          candidates.map((candidate) => candidate.runtimeSession.id),
-          desired,
-          runtimeId,
-        );
-        return runtimeSession.id;
+        for (const append of plan.appends) {
+          await appendPayload(store, runtimeId, append.payload, desired, append.suffix);
+        }
+        if (plan.finalStatus) {
+          await store.setSessionStatus(runtimeId, plan.finalStatus, iso(desired.updatedAt));
+        }
+        return runtimeId;
       } catch (error) {
         retryError = error;
+        const deterministic = isDeterministicChatSyncFailure(error);
+        let latest: RuntimeSession | undefined;
         try {
-          await store.deleteSession(runtimeId);
-          views = await runtimeViews(store, stageId, learnerKey);
+          latest = await store.getSession(runtimeId);
         } catch {
           throw error;
         }
-        continue;
-      }
-    }
-    if (!destination) {
-      const runtimeSession = await createOrGetRuntimeSession(store, {
-        id: baseRuntimeId,
-        kind: 'chat',
-        stageId,
-        learnerKey,
-        status: 'active',
-        createdAt: iso(desired.createdAt),
-        updatedAt: iso(desired.updatedAt),
-      });
-      const records = await store.listRecords(runtimeSession.id);
-      destination = {
-        runtimeSession,
-        records,
-        folded: foldRecords(records),
-        baseRuntimeId,
-        generation: 0,
-      };
-    }
-
-    const changes = changesForSession(desired, destination.folded);
-    const appendCount = changes.changedMessages.length + (changes.stateChanged ? 1 : 0);
-    // Updating a message and its session state takes multiple RuntimeStore
-    // appends. Publish that snapshot through a fresh generation so a failure
-    // cannot make only the new message visible through the previous state.
-    if (
-      destination.folded.state &&
-      changes.changedMessages.length > 0 &&
-      destination.runtimeSession.status !== 'completed'
-    ) {
-      if (!(await completeRuntimeCandidate(store, destination, desired))) {
-        views = await runtimeViews(store, stageId, learnerKey);
-        continue;
-      }
-      views = await runtimeViews(store, stageId, learnerKey);
-      continue;
-    }
-    const needsRollover =
-      destination.records.length > MAX_RUNTIME_RECORDS_PER_CHAT_SESSION ||
-      (appendCount > 0 &&
-        destination.records.length + appendCount > MAX_RUNTIME_RECORDS_PER_CHAT_SESSION);
-    if (
-      destination.runtimeSession.status === 'completed' &&
-      (appendCount > 0 || destination.records.length > MAX_RUNTIME_RECORDS_PER_CHAT_SESSION)
-    ) {
-      await createOrGetRuntimeSession(store, {
-        id: generationRuntimeSessionId(baseRuntimeId, destination.generation + 1),
-        kind: 'chat',
-        stageId,
-        learnerKey,
-        status: 'active',
-        createdAt: iso(desired.createdAt),
-        updatedAt: iso(desired.updatedAt),
-      });
-      views = await runtimeViews(store, stageId, learnerKey);
-      continue;
-    }
-    if (needsRollover) {
-      await completeRuntimeCandidate(store, destination, desired);
-      views = await runtimeViews(store, stageId, learnerKey);
-      continue;
-    }
-
-    let { runtimeSession } = destination;
-    const runtimeId = runtimeSession.id;
-    try {
-      if (appendCount > 0 && runtimeSession.status !== 'active') {
-        await store.setSessionStatus(runtimeId, 'active', iso(desired.updatedAt));
-        runtimeSession = { ...runtimeSession, status: 'active' };
-      }
-      for (const message of changes.changedMessages) {
-        await appendPayload(
-          store,
-          runtimeId,
-          messagePayload(message, desired.updatedAt),
-          desired,
-          `message:${encodeURIComponent(message.id)}`,
-        );
-      }
-      if (changes.stateChanged) {
-        await appendPayload(store, runtimeId, changes.nextState, desired, 'state');
-      }
-
-      const desiredStatus = desired.status === 'completed' ? 'completed' : 'active';
-      if (
-        runtimeSession.status !== desiredStatus &&
-        !(runtimeSession.status === 'completed' && appendCount === 0)
-      ) {
-        await store.setSessionStatus(runtimeId, desiredStatus, iso(desired.updatedAt));
-      }
-      return runtimeId;
-    } catch (error) {
-      retryError = error;
-      let latest: RuntimeSession | undefined;
-      try {
-        latest = await store.getSession(runtimeId);
-      } catch {
-        throw error;
-      }
-      if (latest && !matchesChatPartition(latest, runtimeId, stageId, learnerKey)) {
-        throw error;
-      }
-      if (latest?.status === 'active') {
-        // A generation without a committed state is not externally visible.
-        // Remove its partial records before retrying instead of exposing them
-        // through a later state append or retaining an orphaned session.
-        if (!destination.folded.state) {
-          let latestFolded: FoldedChat;
-          try {
-            latestFolded = foldRecords(await store.listRecords(runtimeId));
-          } catch {
-            throw error;
-          }
-          if (latestFolded.state) throw error;
-          try {
-            await store.deleteSession(runtimeId);
-            views = await runtimeViews(store, stageId, learnerKey);
-            continue;
-          } catch {
-            throw error;
-          }
+        if (latest && !matchesChatPartition(latest, runtimeId, stageId, learnerKey)) {
+          throw error;
         }
-        throw error;
+        if (latest?.status === 'active') {
+          // A generation without a committed state is not externally visible.
+          // Remove its partial records before retrying instead of exposing them
+          // through a later state append or retaining an orphaned session.
+          if (!destination.folded.state) {
+            let latestFolded: FoldedChat;
+            try {
+              latestFolded = foldRecords(await store.listRecords(runtimeId));
+            } catch {
+              throw error;
+            }
+            if (latestFolded.state) {
+              if (deterministic) throw chatSyncValidationError(desired.id, error);
+              views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+              backoffBeforeAttempt = true;
+              continue retryLoop;
+            }
+            try {
+              await store.deleteSession(runtimeId);
+            } catch {
+              throw error;
+            }
+            if (deterministic) throw chatSyncValidationError(desired.id, error);
+            views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+            backoffBeforeAttempt = true;
+            continue retryLoop;
+          }
+          if (deterministic) throw chatSyncValidationError(desired.id, error);
+          views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+          backoffBeforeAttempt = true;
+          continue retryLoop;
+        }
+        if (deterministic) throw chatSyncValidationError(desired.id, error);
+        views = await refreshRuntimeViews(store, stageId, learnerKey, desired.id, views);
+        backoffBeforeAttempt = true;
+        continue retryLoop;
       }
-      views = await runtimeViews(store, stageId, learnerKey);
     }
+    retryError ??= new Error(
+      `Exceeded chat sync plan-step limit for ${JSON.stringify(desired.id)}`,
+    );
+    backoffBeforeAttempt = true;
+    refreshBeforeAttempt = true;
   }
   if (!isolatedWrites) {
     // A failed locked write may exhaust its retries immediately after
     // creating the next generation. Such state-less generations are never a
     // committed snapshot and no other partition writer can be active here.
     try {
-      const unresolved = (await runtimeViews(store, stageId, learnerKey)).filter(
-        (view) =>
-          chatRuntimeIdentity(view.runtimeSession.id, stageId, desired.id) !== undefined &&
-          !view.folded.state,
+      const unresolved = (await runtimeViews(store, stageId, learnerKey, desired.id)).filter(
+        (view) => !view.folded.state,
       );
       await Promise.all(unresolved.map((view) => store.deleteSession(view.runtimeSession.id)));
     } catch {
@@ -1106,8 +902,10 @@ async function syncSessions(
   knownSessionIds: ReadonlySet<string> = new Set(),
   observed: ReadonlyMap<string, ChatSession> = new Map(),
   existingViews?: ChatRuntimeView[],
+  sleep: ChatSyncSleep = defaultChatSyncSleep,
+  targets?: ChatTargets,
 ): Promise<ChatSession[]> {
-  const existing = existingViews ?? (await runtimeViews(store, stageId, learnerKey));
+  const existing = existingViews ?? (await runtimeViews(store, stageId, learnerKey, targets));
   const desiredRuntimeIds = new Map<string, string>();
 
   for (const session of sessions) {
@@ -1121,9 +919,11 @@ async function syncSessions(
         existing,
         isolatedWrites,
         observed.get(session.id),
+        sleep,
       ),
     );
   }
+  let snapshotViews: ChatRuntimeView[] | undefined;
   if (deleteOmitted) {
     const omittedKnownIds = new Set(
       existing.flatMap((view) => {
@@ -1140,8 +940,14 @@ async function syncSessions(
         ensureDeletionMarker(store, stageId, learnerKey, chatSessionId, existing),
       ),
     );
-    const afterSync = await runtimeViews(store, stageId, learnerKey);
+    const afterSync = await runtimeViews(store, stageId, learnerKey, targets);
     const afterSyncById = new Map(afterSync.map((view) => [view.runtimeSession.id, view]));
+    snapshotViews = afterSync;
+    const removedRuntimeIds = new Set<string>();
+    const deleteSession = (runtimeSessionId: string) => {
+      removedRuntimeIds.add(runtimeSessionId);
+      return store.deleteSession(runtimeSessionId);
+    };
     await Promise.all(
       existing.flatMap((view) => {
         const chatSessionId = view.folded.session?.id;
@@ -1154,9 +960,7 @@ async function syncSessions(
         // may still be in flight, so leave them to their writer's retry path.
         if (!chatSessionId) return [];
         if (!desiredRuntimeId) {
-          return knownSessionIds.has(chatSessionId)
-            ? [store.deleteSession(view.runtimeSession.id)]
-            : [];
+          return knownSessionIds.has(chatSessionId) ? [deleteSession(view.runtimeSession.id)] : [];
         }
         if (
           desiredRuntimeId === view.runtimeSession.id ||
@@ -1187,19 +991,31 @@ async function syncSessions(
         ) {
           return [];
         }
-        return [store.deleteSession(view.runtimeSession.id)];
+        return [deleteSession(view.runtimeSession.id)];
       }),
     );
+    // Drop the rows this pass just deleted: the snapshot below is afterSync.
+    if (snapshotViews) {
+      snapshotViews = snapshotViews.filter(
+        (view) => !removedRuntimeIds.has(view.runtimeSession.id),
+      );
+    }
   }
-  return loadRuntimeSessions(store, stageId, learnerKey);
+  // afterSync already read the partition after every write above; the only
+  // difference a fresh read would show is the sessions just deleted, so drop
+  // those instead of scanning the whole stage again.
+  return loadRuntimeSessions(store, stageId, learnerKey, snapshotViews);
 }
 
 async function loadRuntimeSessions(
   store: RuntimeStore,
   stageId: string,
   learnerKey: string,
+  existingViews?: ChatRuntimeView[],
 ): Promise<ChatSession[]> {
-  const views = await runtimeViews(store, stageId, learnerKey);
+  // Callers that already read this partition hand the views in: a second full
+  // read of every session and every record cannot change what they return.
+  const views = existingViews ?? (await runtimeViews(store, stageId, learnerKey));
   const deletedChatSessionIds = new Set(deletionMarkersByChatId(views, stageId).keys());
   const restoreMarker = currentRestoreMarker(views, stageId);
   const supersededRuntimeSessionIds = new Set(
@@ -1235,7 +1051,7 @@ async function loadRuntimeSessions(
     .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
 }
 
-/** Persist the complete chat-session set for a stage. */
+/** Persist the caller's managed chat sessions, by default the complete stage. */
 export async function saveChatSessions(
   stageId: string,
   sessions: ChatSession[],
@@ -1243,17 +1059,37 @@ export async function saveChatSessions(
 ): Promise<void> {
   const resolved = await context(options);
   const queueKey = `${stageId}\0${resolved.learnerKey}`;
-  const nextSessions = sessions ?? [];
+  const snapshot = options.snapshot;
+  if (snapshot?.deleteIds && !snapshot.managedTypes) {
+    throw new InvalidChatSaveScopeError('Explicit chat deletion requires a managed scope');
+  }
+  const scope = snapshot?.managedTypes ? scopedChatSave(snapshot, sessions) : undefined;
+  const callerSnapshot = scope ? { ...snapshot, sessions: scope.baseline } : snapshot;
+  const nextSessions = scope?.sessions ?? sessions ?? [];
+  async function checkPartition() {
+    if (
+      (snapshot?.stageId !== undefined && (snapshot.stageId !== stageId || !snapshot.learnerKey)) ||
+      (snapshot?.learnerKey !== undefined && snapshot.learnerKey !== resolved.learnerKey) ||
+      (await chatLearnerKey(options)) !== resolved.learnerKey
+    ) {
+      throw new InvalidChatSaveScopeError('Chat snapshot belongs to another stage or learner');
+    }
+  }
   try {
     await enqueue(
       resolved.store,
       queueKey,
       stageId,
-      resolved.requiresCrossRealmLock,
       async (isolatedWrites) => {
-        let beforeSave = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
+        await checkPartition();
+        if (scope?.targets.size === 0) return;
+        let beforeSave = await runtimeViews(
+          resolved.store,
+          stageId,
+          resolved.learnerKey,
+          scope?.targets,
+        );
         const restoreMarker = currentRestoreMarker(beforeSave, stageId) ?? null;
-        const callerSnapshot = options.snapshot;
         if (
           callerSnapshot &&
           callerSnapshot.restoreMarker !== undefined &&
@@ -1287,9 +1123,13 @@ export async function saveChatSessions(
         ) {
           // The caller loaded no authoritative runtime snapshot. Once storage
           // recovers, preserve any still-staged legacy rows while merging the
-          // caller's new chats; clearing legacy below is safe only after both
-          // sets have reached RuntimeStore.
-          const recoveredLegacy = (await resolved.legacyStore.load(stageId)).map(normalizeSession);
+          // caller's new chats. The per-partition clear guard below separately
+          // protects a legacy source whose last load skipped malformed rows.
+          const recoveredConversion = normalizeLegacyConversion(
+            await resolved.legacyStore.load(stageId),
+          );
+          rememberSkippedLegacyRows(resolved.store, queueKey, recoveredConversion.skippedRows);
+          const recoveredLegacy = recoveredConversion.sessions;
           if (recoveredLegacy.length > 0) {
             const recoveredById = new Map(recoveredLegacy.map((session) => [session.id, session]));
             for (const session of nextSessions) recoveredById.set(session.id, session);
@@ -1354,6 +1194,8 @@ export async function saveChatSessions(
           knownSessionIds,
           priorObservedSessions,
           beforeSave,
+          resolved.sleep,
+          scope?.targets,
         );
         // Keep the tombstone authoritative until the deliberately reused chat
         // id has been durably synced. If marker cleanup fails, this save fails
@@ -1361,6 +1203,10 @@ export async function saveChatSessions(
         await Promise.all(
           supersededMarkerViews.map((view) => resolved.store.deleteSession(view.runtimeSession.id)),
         );
+        await checkPartition();
+        // A partial save has no authority over whole-partition observations
+        // or the legacy source. Its caller carries the next explicit snapshot.
+        if (scope) return;
         rememberObservedIds(
           resolved.store,
           queueKey,
@@ -1370,7 +1216,12 @@ export async function saveChatSessions(
         // Keep conflict observations aligned with the state the caller really
         // saw, even when this save silently preserved a newer cross-tab value.
         rememberObservedSessions(resolved.store, queueKey, nextSessions);
-        await resolved.legacyStore.clear(stageId);
+        const unsafeToClear = skippedLegacyRows(resolved.store, queueKey);
+        if (unsafeToClear) {
+          warnSkippedLegacyRows(stageId, unsafeToClear);
+        } else {
+          await resolved.legacyStore.clear(stageId);
+        }
       },
       options.globalLockHeld,
     );
@@ -1380,8 +1231,8 @@ export async function saveChatSessions(
     // a safe no-op; any chat creation, edit, or deletion must still fail loud.
     if (
       error instanceof ChatStorageLockUnavailableError &&
-      (options.snapshot
-        ? matchesSnapshot(options.snapshot, nextSessions)
+      (callerSnapshot
+        ? matchesSnapshot(callerSnapshot, nextSessions)
         : matchesObservedSessions(resolved.store, queueKey, nextSessions))
     ) {
       return;
@@ -1397,59 +1248,53 @@ export async function loadChatSessions(
 ): Promise<ChatSession[]> {
   const resolved = await context(options);
   const queueKey = `${stageId}\0${resolved.learnerKey}`;
+  function reportSnapshot(sessions: ChatSession[], restoreMarker: string | null | undefined) {
+    options.onSnapshot?.({
+      sessions: structuredClone(sessions),
+      stageId,
+      learnerKey: resolved.learnerKey,
+      restoreMarker,
+    });
+  }
   let legacy: ChatSession[] = [];
   let runtimeReadSucceeded = false;
   let readRestoreMarker: string | null | undefined;
   try {
-    return await enqueue(
-      resolved.store,
-      queueKey,
-      stageId,
-      resolved.requiresCrossRealmLock,
-      async (isolatedWrites) => {
-        // Read legacy rows only after entering the same partition queue/lock as
-        // saves. Otherwise a delayed migration can replay a snapshot captured
-        // before a concurrent save cleared it and resurrect deleted chats.
-        legacy = (await resolved.legacyStore.load(stageId)).map(normalizeSession);
-        let beforeLoad = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
-        let restoreMarker = currentRestoreMarker(beforeLoad, stageId) ?? null;
-        readRestoreMarker = restoreMarker;
-        if (restoreMarker !== null) {
-          const markerView = beforeLoad.find((view) => view.runtimeSession.id === restoreMarker);
-          const targets = restoreMarkerTargets(markerView);
-          if (markerView && targets.length > 0) {
-            await Promise.all(
-              targets.map((runtimeSessionId) => resolved.store.deleteSession(runtimeSessionId)),
-            );
-            await finalizeRestoreMarker(resolved.store, markerView.runtimeSession);
-            beforeLoad = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
-            restoreMarker = currentRestoreMarker(beforeLoad, stageId) ?? null;
-            readRestoreMarker = restoreMarker;
-          }
+    return await enqueue(resolved.store, queueKey, stageId, async (isolatedWrites) => {
+      // Read legacy rows only after entering the same partition queue/lock as
+      // saves. Otherwise a delayed migration can replay a snapshot captured
+      // before a concurrent save cleared it and resurrect deleted chats.
+      const rawLegacy = await resolved.legacyStore.load(stageId);
+      const conversion = normalizeLegacyConversion(rawLegacy);
+      legacy = conversion.sessions;
+      if (options.observe !== false) {
+        rememberSkippedLegacyRows(resolved.store, queueKey, conversion.skippedRows);
+      }
+      // Rows the stricter serializer refuses stay in the legacy source (clear
+      // is blocked on both load and save paths by the per-partition guard)
+      // and are excluded from the snapshot until the shape is supported.
+      warnSkippedLegacyRows(stageId, conversion.skippedRows);
+      let beforeLoad = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
+      let restoreMarker = currentRestoreMarker(beforeLoad, stageId) ?? null;
+      readRestoreMarker = restoreMarker;
+      if (restoreMarker !== null) {
+        const markerView = beforeLoad.find((view) => view.runtimeSession.id === restoreMarker);
+        const targets = restoreMarkerTargets(markerView);
+        if (markerView && targets.length > 0) {
+          await Promise.all(
+            targets.map((runtimeSessionId) => resolved.store.deleteSession(runtimeSessionId)),
+          );
+          await finalizeRestoreMarker(resolved.store, markerView.runtimeSession);
+          beforeLoad = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
+          restoreMarker = currentRestoreMarker(beforeLoad, stageId) ?? null;
+          readRestoreMarker = restoreMarker;
         }
-        if (legacy.length === 0) {
-          const loaded = await loadRuntimeSessions(resolved.store, stageId, resolved.learnerKey);
-          runtimeReadSucceeded = true;
-          if (options.observe !== false) {
-            rememberObservedIds(
-              resolved.store,
-              queueKey,
-              loaded.map((session) => session.id),
-            );
-            rememberObservedSessions(resolved.store, queueKey, loaded);
-          }
-          reportSnapshot(options, loaded, restoreMarker);
-          return loaded;
-        }
-        const migrated = await syncSessions(
+      }
+      if (legacy.length === 0) {
+        const loaded = await loadRuntimeSessions(
           resolved.store,
           stageId,
           resolved.learnerKey,
-          legacy,
-          false,
-          isolatedWrites,
-          undefined,
-          undefined,
           beforeLoad,
         );
         runtimeReadSucceeded = true;
@@ -1457,22 +1302,48 @@ export async function loadChatSessions(
           rememberObservedIds(
             resolved.store,
             queueKey,
-            migrated.map((session) => session.id),
+            loaded.map((session) => session.id),
           );
-          rememberObservedSessions(resolved.store, queueKey, migrated);
+          rememberObservedSessions(resolved.store, queueKey, loaded);
         }
-        await resolved.legacyStore.clear(stageId);
-        reportSnapshot(options, migrated, restoreMarker);
-        return migrated;
-      },
-    );
+        reportSnapshot(loaded, restoreMarker);
+        return loaded;
+      }
+      const migrated = await syncSessions(
+        resolved.store,
+        stageId,
+        resolved.learnerKey,
+        legacy,
+        false,
+        isolatedWrites,
+        undefined,
+        undefined,
+        beforeLoad,
+        resolved.sleep,
+      );
+      runtimeReadSucceeded = true;
+      if (options.observe !== false) {
+        rememberObservedIds(
+          resolved.store,
+          queueKey,
+          migrated.map((session) => session.id),
+        );
+        rememberObservedSessions(resolved.store, queueKey, migrated);
+      }
+      if (conversion.skippedRows.length === 0) await resolved.legacyStore.clear(stageId);
+      reportSnapshot(migrated, restoreMarker);
+      return migrated;
+    });
   } catch (error) {
     if (error instanceof ChatStorageLockUnavailableError) {
       // No-lock environments cannot safely migrate or clear the shared legacy
       // table, but a read-only legacy snapshot keeps pre-cutover history
       // visible. Strict callers such as backup export still fail loud.
       if (options.fallbackToLegacyOnError === false) throw error;
-      const readOnlyLegacy = (await resolved.legacyStore.load(stageId)).map(normalizeSession);
+      const conversion = normalizeLegacyConversion(await resolved.legacyStore.load(stageId));
+      const readOnlyLegacy = conversion.sessions;
+      rememberSkippedLegacyRows(resolved.store, queueKey, conversion.skippedRows);
+      warnSkippedLegacyRows(stageId, conversion.skippedRows);
       if (readOnlyLegacy.length === 0) throw error;
       if (options.observe !== false) {
         rememberObservedIds(
@@ -1482,7 +1353,7 @@ export async function loadChatSessions(
         );
         rememberObservedSessions(resolved.store, queueKey, readOnlyLegacy);
       }
-      reportSnapshot(options, readOnlyLegacy, undefined);
+      reportSnapshot(readOnlyLegacy, undefined);
       console.warn(`Loaded legacy chat sessions without migration for stage ${stageId}:`, error);
       return readOnlyLegacy;
     }
@@ -1504,8 +1375,11 @@ export async function loadChatSessions(
       rememberObservedSessions(resolved.store, queueKey, legacy);
     }
     if (options.fallbackToLegacyOnError === false) throw error;
-    if (legacy.length === 0) throw error;
-    reportSnapshot(options, legacy, runtimeReadSucceeded ? readRestoreMarker : undefined);
+    if (legacy.length === 0) {
+      reportSnapshot([], undefined);
+      throw error;
+    }
+    reportSnapshot(legacy, runtimeReadSucceeded ? readRestoreMarker : undefined);
     console.warn(`Failed to migrate chat sessions for stage ${stageId}:`, error);
     return legacy;
   }
@@ -1518,7 +1392,7 @@ export async function clearRuntimeChatSessions(
 ): Promise<void> {
   const resolved = await context(options);
   const queueKey = `${stageId}\0${resolved.learnerKey}`;
-  await enqueue(resolved.store, queueKey, stageId, resolved.requiresCrossRealmLock, async () => {
+  await enqueue(resolved.store, queueKey, stageId, async () => {
     await clearRuntimeChatSessionsUnlocked(resolved.store, stageId, resolved.learnerKey, queueKey);
   });
 }
@@ -1533,116 +1407,4 @@ async function clearRuntimeChatSessionsUnlocked(
   await Promise.all(views.map((view) => store.deleteSession(view.runtimeSession.id)));
   rememberObservedIds(store, queueKey, []);
   rememberObservedSessions(store, queueKey, []);
-}
-
-/** Stage legacy backup rows and clear their runtime partitions under the same locks. */
-export async function restoreChatSessionsFromBackup(
-  stageIds: string[],
-  restoreLegacyRows: () => Promise<void>,
-  options: ChatStorageRestoreOptions = {},
-): Promise<void> {
-  const resolved = await context(options);
-  const orderedStageIds = [...new Set(stageIds)].sort();
-  const queueKeys = orderedStageIds.map((stageId) => `${stageId}\0${resolved.learnerKey}`);
-  // Snapshot only work that predates this restore. A later save may be queued
-  // behind an exclusive maintenance request; awaiting it while holding the
-  // shared global lock would create a cycle (restore -> save -> maintenance -> restore).
-  const existingQueues = storeQueues.get(resolved.store);
-  const precedingWrites = queueKeys
-    .map((queueKey) => existingQueues?.get(queueKey))
-    .filter((pending): pending is Promise<void> => pending !== undefined);
-
-  async function withStageLock(index: number, isolatedWrites = false): Promise<void> {
-    if (index < orderedStageIds.length) {
-      const stageId = orderedStageIds[index]!;
-      const queueKey = queueKeys[index]!;
-      await withPartitionLocks(stageId, queueKey, resolved.requiresCrossRealmLock, (isolated) =>
-        withStageLock(index + 1, isolatedWrites || isolated),
-      );
-      return;
-    }
-
-    const existingByStage = new Map<string, ChatRuntimeView[]>();
-    for (const stageId of orderedStageIds) {
-      existingByStage.set(
-        stageId,
-        await runtimeViews(resolved.store, stageId, resolved.learnerKey),
-      );
-    }
-    await restoreLegacyRows();
-    const restoreMarkers: RuntimeSession[] = [];
-    try {
-      for (const stageId of orderedStageIds) {
-        restoreMarkers.push(
-          await createRestoreMarker(
-            resolved.store,
-            stageId,
-            resolved.learnerKey,
-            (existingByStage.get(stageId) ?? []).map((view) => view.runtimeSession.id),
-          ),
-        );
-      }
-    } catch (error) {
-      await Promise.allSettled(
-        restoreMarkers.map((marker) => resolved.store.deleteSession(marker.id)),
-      );
-      await options.rollbackLegacyRows?.();
-      throw error;
-    }
-    for (const stageId of orderedStageIds) {
-      await Promise.all(
-        (existingByStage.get(stageId) ?? []).map((view) =>
-          resolved.store.deleteSession(view.runtimeSession.id),
-        ),
-      );
-    }
-    for (const stageId of orderedStageIds) {
-      const marker = restoreMarkers.find((candidate) => candidate.stageId === stageId)!;
-      await finalizeRestoreMarker(resolved.store, marker);
-      const beforeMigration = await runtimeViews(resolved.store, stageId, resolved.learnerKey);
-      const restored = (await resolved.legacyStore.load(stageId)).map(normalizeSession);
-      await syncSessions(
-        resolved.store,
-        stageId,
-        resolved.learnerKey,
-        restored,
-        false,
-        isolatedWrites,
-        undefined,
-        undefined,
-        beforeMigration,
-      );
-      await resolved.legacyStore.clear(stageId);
-    }
-  }
-
-  const restoreAfterPrecedingWrites = async (): Promise<void> => {
-    await Promise.all(precedingWrites);
-    await withStageLock(0);
-  };
-
-  if (options.globalLockHeld) {
-    await restoreAfterPrecedingWrites();
-    return;
-  }
-  if (typeof navigator !== 'undefined' && navigator.locks) {
-    // The queue snapshot and shared-lock request are synchronous with respect
-    // to other JavaScript tasks. New saves either join this shared epoch and
-    // coordinate on partition locks, or wait behind a later exclusive request.
-    await withChatStorageSharedLock(restoreAfterPrecedingWrites);
-    return;
-  }
-  if (resolved.requiresCrossRealmLock) {
-    throw new ChatStorageLockUnavailableError(
-      'Chat storage requires the Web Locks API in this browser',
-    );
-  }
-  // Without Web Locks, serialize the whole restore against same-realm writers.
-  await Promise.all(precedingWrites);
-  await withChatStorageExclusiveLock(() => withStageLock(0));
-}
-
-/** Clear the legacy table during stage deletion; RuntimeStore cascades separately. */
-export async function deleteChatSessions(stageId: string): Promise<void> {
-  await dexieLegacyStore.clear(stageId);
 }

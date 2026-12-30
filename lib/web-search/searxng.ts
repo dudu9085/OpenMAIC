@@ -9,6 +9,7 @@ import { createLogger } from '@/lib/logger';
 import { proxyFetch } from '@/lib/server/proxy-fetch';
 import type { WebSearchResult, WebSearchSource } from '@/lib/types/web-search';
 import { normalizeWebSearchQuery } from './utils';
+import { searchRefusal } from './errors';
 
 const log = createLogger('SearXNG');
 
@@ -52,8 +53,9 @@ export async function searchWithSearxng(params: {
   query: string;
   maxResults?: number;
   baseUrl?: string;
+  signal?: AbortSignal;
 }): Promise<WebSearchResult> {
-  const { query: rawQuery, maxResults = 5, baseUrl } = params;
+  const { query: rawQuery, maxResults = 5, baseUrl, signal } = params;
   const query = normalizeWebSearchQuery(rawQuery);
 
   if (!baseUrl?.trim()) {
@@ -65,11 +67,16 @@ export async function searchWithSearxng(params: {
   const res = await proxyFetch(requestUrl, {
     method: 'GET',
     headers: SEARXNG_HEADERS,
+    ...(signal ? { signal } : {}),
   });
 
   if (!res.ok) {
     const errorText = await res.text().catch(() => '');
-    throw new Error(`SearXNG error (${res.status}): ${errorText || res.statusText}`);
+    throw searchRefusal(
+      'SearXNG',
+      res.status,
+      `SearXNG error (${res.status}): ${errorText || res.statusText}`,
+    );
   }
 
   const rawText = await res.text();

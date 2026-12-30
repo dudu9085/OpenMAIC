@@ -160,10 +160,28 @@ async function hydrated(storage: PersistStorageUnderTest): Promise<PersistStorag
 
 /** Health events raised during a test, in order. */
 let health: PersistHealthEvent[] = [];
-/** Just the ones the user would actually see as a standing problem. */
-const problems = () => health.filter((e) => e.status !== 'recovered').map((e) => e.name);
+/**
+ * Just the ones the user would actually see as a standing problem — one entry
+ * per key. A key whose storage stays down reports the same standing problem
+ * again on every recovery attempt, and how many attempts elapse inside
+ * `flushTasks` is wall-clock, not code: the user-visible fact is which keys
+ * stand, not how often the channel repeated itself.
+ */
+const problems = () => [
+  ...new Set(health.filter((e) => e.status !== 'recovered').map((e) => e.name)),
+];
+
+/** Every timer of the running test, so that none reports into the next one. */
+let timers: ReturnType<typeof setTimeout>[] = [];
 
 beforeEach(() => {
+  timers = [];
+  const start = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number) => {
+    const timer = start(run, ms);
+    timers.push(timer);
+    return timer;
+  }) as typeof setTimeout);
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   resetPersistHealth();
@@ -171,6 +189,9 @@ beforeEach(() => {
   subscribeToPersistHealth((event) => health.push(event));
 });
 afterEach(() => {
+  // A key whose storage stays down retries for over a second, and its last
+  // attempt reports `changes-lost`.
+  timers.forEach((timer) => clearTimeout(timer));
   vi.restoreAllMocks();
   resetPersistHealth();
 });

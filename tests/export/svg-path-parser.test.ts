@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach } from 'vitest';
-import { toPoints, getSvgPathRange } from '@/lib/export/svg-path-parser';
+import { toPoints, getSvgPathRange } from '@openmaic/exporter/pptx';
 
 describe('toPoints', () => {
   beforeEach(() => {
@@ -68,5 +68,34 @@ describe('getSvgPathRange', () => {
       maxX: 100,
       maxY: 50,
     });
+  });
+});
+
+describe('toPoints absolute coordinates', () => {
+  test('resolves relative commands to absolute points', () => {
+    expect(toPoints('M 10 10 l 20 0 l 0 20 z')).toMatchObject([
+      { type: 'M', x: 10, y: 10 },
+      { type: 'L', x: 30, y: 10 },
+      { type: 'L', x: 30, y: 30 },
+      { close: true },
+    ]);
+  });
+
+  test('keeps H and V segments as line points', () => {
+    expect(toPoints('M 0 0 H 100 V 50 H 0 Z')).toMatchObject([
+      { type: 'M', x: 0, y: 0 },
+      { type: 'L', x: 100, y: 0 },
+      { type: 'L', x: 100, y: 50 },
+      { type: 'L', x: 0, y: 50 },
+      { close: true },
+    ]);
+  });
+
+  test('keeps smooth curves and ends relative arcs at their endpoint', () => {
+    expect(toPoints('M 0 0 C 10 0 20 10 30 10 S 50 20 60 0')).toHaveLength(3);
+    const arc = toPoints('M 100 100 a 50 50 0 0 1 100 0');
+    const end = arc.at(-1) as { x: number; y: number };
+    expect(end.x).toBeCloseTo(200);
+    expect(end.y).toBeCloseTo(100);
   });
 });

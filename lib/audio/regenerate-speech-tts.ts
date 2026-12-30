@@ -1,41 +1,57 @@
 /**
  * Per-speech managed-TTS helpers for the timeline editor.
  *
- * Audio is keyed and produced exactly like the generation pipeline: the cache
- * key is `tts_s<sceneOrder>_<actionId>` (see use-scene-generator /
- * classroom-media-generation) and synthesis delegates to `generateAndStoreTTS`,
- * so the request/store contract and key scheme stay single-sourced.
+ * New audio receives an allocated pool identity from `generateAndStoreTTS`.
+ * The old `tts_s<sceneOrder>_<actionId>` shape remains only as a compatibility
+ * read/delete key for documents and cached rows created before allocation.
  */
-import { db } from '@/lib/utils/database';
-import { useSettingsStore } from '@/lib/store/settings';
-import { generateAndStoreTTS } from '@/lib/hooks/use-scene-generator';
+import { db } from '@/lib/device-storage/database';
+import { serverTTSAvailable } from '@/lib/audio/tts-selection';
+import { generateAndStoreTTS } from '@/lib/audio/narration-tts';
+import { useStageStore } from '@/lib/store/stage';
+import { mayNameAPoolAsset } from '@/lib/media/media-placeholder';
+import { resolveAudioBlob } from '@/lib/media/resolve-audio-bytes';
+import { assetRefExists } from '@/lib/media/use-asset-url';
+import { mayGenerateForStage } from '@/lib/classroom/generation-permission';
 
-/** Canonical audio cache key — matches the generation pipeline. */
+/** Legacy deterministic Dexie key used before pool allocation. */
 export function speechAudioId(sceneOrder: number, actionId: string): string {
   return `tts_s${sceneOrder}_${actionId}`;
 }
 
 /**
- * The audio key for a speech action: its stamped `audioId` (set by the pipeline
- * or a prior regen) if present, else the canonical derived key. Single source
- * of truth for "what blob belongs to this speech line".
+ * Return only the identity stamped on the action. Allocated ids cannot be
+ * reconstructed: no audioId means no current audio reference.
  */
 export function resolveSpeechAudioId(
-  sceneOrder: number,
+  _sceneOrder: number,
   action: { id?: string; audioId?: string },
-): string {
-  return action.audioId || speechAudioId(sceneOrder, action.id ?? '');
+): string | undefined {
+  return action.audioId;
 }
 
-/** Managed (server) TTS is on — browser-native TTS has no cached file to manage. */
+/** Locate a pre-allocation Dexie row for a legacy action with no audioId. */
+export async function resolveLegacySpeechAudioId(
+  sceneOrder: number,
+  action: { id?: string; audioId?: string; audioInvalidated?: boolean },
+): Promise<string | undefined> {
+  if (action.audioId || action.audioInvalidated || !action.id) return undefined;
+  const legacyId = speechAudioId(sceneOrder, action.id);
+  return (await db.audioFiles.get(legacyId)) ? legacyId : undefined;
+}
+
+/**
+ * Managed (server) TTS is on: the workspace's tts slot resolves to a provider
+ * other than browser speech, which has no cached file to manage.
+ */
 export function isManagedTtsActive(): boolean {
-  const s = useSettingsStore.getState();
-  return s.ttsEnabled && s.ttsProviderId !== 'browser-native-tts';
+  return serverTTSAvailable();
 }
 
-/** True if an audio blob is cached under this exact audioId. */
+/** Whether there is audio under this exact audioId, in this browser or in the asset pool. */
 export async function audioExists(audioId: string): Promise<boolean> {
-  return !!(await db.audioFiles.get(audioId));
+  if (await db.audioFiles.get(audioId)) return true;
+  return mayNameAPoolAsset(audioId) && assetRefExists(audioId);
 }
 
 /** Existence for many audioIds in one IndexedDB round-trip. */
@@ -49,44 +65,33 @@ export async function audioExistsBulk(audioIds: string[]): Promise<Set<string>> 
   return have;
 }
 
-/** Object URL for the audio cached under this exact audioId (caller revokes). */
+/** Object URL for the audio this id currently resolves to (caller revokes). */
 export async function audioObjectUrl(audioId: string): Promise<string | null> {
-  const rec = await db.audioFiles.get(audioId);
-  return rec ? URL.createObjectURL(rec.blob) : null;
+  const blob = await resolveAudioBlob(audioId);
+  return blob ? URL.createObjectURL(blob) : null;
 }
 
 /**
- * Discard the cached audio for a speech line (both its stamped audioId, if any,
- * and the canonical derived key). Called when the user edits a line's text: the
- * cache key is derived from sceneOrder+actionId (not the text), so without this
- * the stale blob would keep replaying for the new wording. After this the line
- * reads as "not voiced" and must be regenerated.
- */
-export async function discardSpeechAudio(
-  sceneOrder: number,
-  action: { id?: string; audioId?: string },
-): Promise<void> {
-  if (!action.id) return;
-  const ids = new Set([speechAudioId(sceneOrder, action.id)]);
-  if (action.audioId) ids.add(action.audioId);
-  await db.audioFiles.bulkDelete([...ids]);
-}
-
-/**
- * (Re)generate TTS for one speech line and cache it under the canonical key.
- * Returns the audioId on success, or null when TTS isn't applicable. Throws if
- * synthesis fails. Delegates to the pipeline's `generateAndStoreTTS`.
+ * (Re)generate TTS for one speech line.
+ *
+ * The clip always gets a fresh allocation (see `generateAndStoreTTS`): another
+ * document may hold the old id, and no browser can prove it does not. Returns
+ * the id on success, or null when TTS isn't applicable.
  */
 export async function regenerateSpeechAudio(
   sceneOrder: number,
-  action: { id?: string; text?: string },
+  action: { id?: string; text?: string; audioId?: string },
   language?: string,
   signal?: AbortSignal,
 ): Promise<string | null> {
   if (!isManagedTtsActive()) return null;
   const text = action.text?.trim();
   if (!text || !action.id) return null;
-  const audioId = speechAudioId(sceneOrder, action.id);
-  await generateAndStoreTTS(audioId, text, language, signal);
-  return audioId;
+  const requestId = `tts_request_s${sceneOrder}_${action.id}`;
+  const stageId = useStageStore.getState().stage?.id;
+  // Regenerating narration calls the TTS provider and allocates a fresh pool
+  // asset, so it is gated exactly like every other way generation starts. The
+  // surfaces withhold the control too; refusing here keeps the two one rule.
+  if (!mayGenerateForStage(stageId)) return null;
+  return generateAndStoreTTS(requestId, text, language, signal, undefined, stageId);
 }

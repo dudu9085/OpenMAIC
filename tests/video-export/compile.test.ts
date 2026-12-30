@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_VIDEO_WAIT_MS } from '@/lib/choreography';
+import { estimateSpeechDurationMs, MAX_VIDEO_WAIT_MS } from '@/lib/choreography';
 import { compileVideoTimeline, emitManifest, VideoTimelineCompileError } from '@/lib/video-export';
 import {
   NO_ASSETS,
@@ -36,7 +36,7 @@ describe('compileVideoTimeline — end-to-end golden', () => {
   it('stamps the envelope + config', () => {
     expect(ir).toMatchObject({
       schema: 'openmaic.videoTimeline',
-      version: 1,
+      version: 4,
       compiler: 'openmaic-video-timeline',
       stage: { id: 'stg', name: 'Demo' },
       config: { playbackSpeed: 1, ttsEnabled: true, whiteboardInitiallyOpen: false },
@@ -60,15 +60,27 @@ describe('compileVideoTimeline — end-to-end golden', () => {
     expect(s0.effects[0].geometry).not.toBeNull();
   });
 
-  it('represents the quiz scene as unsupported (placeholder base + marker + diagnostic), never dropped', () => {
+  it('represents the quiz scene as a deterministic cover visual, never dropped', () => {
     const q0 = ir.scenes[1];
-    expect(q0).toMatchObject({ index: 1, type: 'quiz', supported: false, startMs: 5000 });
-    expect(q0.base.kind).toBe('placeholder');
-    expect(q0.base.reason).toMatch(/Quiz/);
-    expect(q0.markers[0].kind).toBe('unsupported-scene');
+    expect(q0).toMatchObject({ index: 1, type: 'quiz', supported: true, startMs: 5000 });
+    expect(q0.base.kind).toBe('visual-segments');
+    expect(q0.visuals).toEqual([
+      {
+        kind: 'quiz-cover',
+        startMs: 5000,
+        durationMs: 2500,
+        title: 'q0',
+        questionCount: 0,
+        totalPoints: 0,
+      },
+    ]);
+    expect(q0.markers).not.toContainEqual(expect.objectContaining({ kind: 'unsupported-scene' }));
     // quiz narration is still on the timeline
     expect(q0.narration.map((n) => n.text)).toEqual(['Answer this']);
     expect(ir.diagnostics).toContainEqual(
+      expect.objectContaining({ severity: 'info', code: 'cover-card', sceneId: 'q0' }),
+    );
+    expect(ir.diagnostics).not.toContainEqual(
       expect.objectContaining({ code: 'unsupported-scene', sceneId: 'q0' }),
     );
   });
@@ -194,15 +206,18 @@ describe('compileVideoTimeline — play_video placement & availability', () => {
       },
     );
     const first = ir.scenes[0].videos[0];
-    // The absent-media clip is skipped (0ms), not held for the safety cap — even
-    // though a stored 4000ms duration exists for the shared id `dup`.
-    expect(first.durationMs).toBe(0);
+    // The absent-media clip is skipped, not held for the safety cap — even though
+    // a stored 4000ms duration exists for the shared id `dup`. Alone on its page
+    // it holds the empty-scene beat, so the still page shows.
+    const beat = estimateSpeechDurationMs('');
+    expect(first.durationMs).toBe(beat);
     expect(first.durationSource).toBe('skipped');
     expect(first.present).toBe(false);
-    // Scene 2 (whose video IS available) starts at 0, not 300000, and plays 4000ms.
-    expect(ir.scenes[1].startMs).toBe(0);
+    // Scene 2 (whose video IS available) starts after that beat, not at 300000,
+    // and plays 4000ms.
+    expect(ir.scenes[1].startMs).toBe(beat);
     expect(ir.scenes[1].videos[0].durationMs).toBe(4000);
-    expect(ir.totalDurationMs).toBe(4000);
+    expect(ir.totalDurationMs).toBe(beat + 4000);
   });
 
   it('degrades placement (geometry null, rotate 0) when the target element is missing', () => {

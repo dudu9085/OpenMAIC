@@ -1,11 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
-import {
-  completeSummaryForScenes,
-  pendingCompleteSummary,
-  readSceneQuizAnswers,
-  summarizeScenes,
-} from '@/lib/classroom/complete-summary';
-import type { Scene, QuizQuestion } from '@/lib/types/stage';
+import { describe, it, expect } from 'vitest';
+import { summarizeScenes } from '@/lib/classroom/complete-summary';
+import type { QuizAttempt } from '@/lib/quiz/attempts';
+import type { Scene } from '@/lib/types/stage';
 
 function slide(id: string, order: number): Scene {
   return {
@@ -18,14 +14,14 @@ function slide(id: string, order: number): Scene {
   };
 }
 
-function quizScene(id: string, order: number, questions: QuizQuestion[]): Scene {
+function quizScene(id: string, order: number): Scene {
   return {
     id,
     stageId: 's1',
     type: 'quiz',
     title: id,
     order,
-    content: { type: 'quiz', questions },
+    content: { type: 'quiz', questions: [] },
   };
 }
 
@@ -40,109 +36,71 @@ function interactive(id: string, order: number): Scene {
   };
 }
 
-const choiceQ = (id: string, answer: string[]): QuizQuestion => ({
-  id,
-  type: 'single',
-  question: id,
-  options: [
-    { value: 'a', label: 'A' },
-    { value: 'b', label: 'B' },
-  ],
-  answer,
-  hasAnswer: true,
-  points: 1,
-});
+type Status = NonNullable<QuizAttempt['results']>[number]['status'];
+
+function attempts(byPage: Record<string, Status[] | 'answering' | 'grading'>) {
+  return new Map(
+    Object.entries(byPage).map(([sceneId, marks]): [string, QuizAttempt] => [
+      sceneId,
+      {
+        sceneId,
+        attemptId: sceneId,
+        answers: {},
+        updatedAt: 1,
+        ...(typeof marks === 'string'
+          ? { phase: marks }
+          : {
+              phase: 'graded',
+              results: marks.map((status, i) => ({ questionId: `${i}`, status, earned: 0 })),
+            }),
+      },
+    ]),
+  );
+}
 
 describe('summarizeScenes', () => {
-  it('skips a legacy scene without stageId before loading runtime answers', async () => {
-    const { stageId: _stageId, ...legacy } = quizScene('legacy', 0, [choiceQ('qa', ['a'])]);
-    const load = vi.fn();
-
-    await expect(readSceneQuizAnswers(legacy, load)).resolves.toBeUndefined();
-    expect(load).not.toHaveBeenCalled();
-  });
-
-  it('shows the new classroom baseline while its async summary is pending', () => {
-    const previousScenes = [quizScene('old', 0, [choiceQ('old-q', ['a'])])];
-    const nextScenes = [slide('new-1', 0), slide('new-2', 1)];
-    const previous = {
-      scenes: previousScenes,
-      summary: { countsByType: { quiz: 1 }, quiz: { correct: 1, total: 1, pct: 100 } },
-    };
-
-    expect(completeSummaryForScenes(nextScenes, previous)).toEqual({
-      countsByType: { slide: 2 },
-      quiz: null,
-    });
-  });
-
-  it('seeds a new completion page with its synchronous scene-count baseline', () => {
-    const scenes = [slide('new-1', 0), slide('new-2', 1), interactive('new-3', 2)];
-
-    expect(pendingCompleteSummary(scenes)).toEqual({
-      countsByType: { slide: 2, interactive: 1 },
-      quiz: null,
-    });
-  });
-
-  it('counts scenes by type and omits zeros', async () => {
-    const scenes = [slide('s1', 0), slide('s2', 1), interactive('i1', 2)];
-    const result = await summarizeScenes(scenes, async () => ({}));
+  it('counts scenes by type and omits zeros', () => {
+    const result = summarizeScenes(
+      [slide('s1', 0), slide('s2', 1), interactive('i1', 2)],
+      attempts({}),
+    );
     expect(result.countsByType).toEqual({ slide: 2, interactive: 1 });
     expect(result.quiz).toBeNull();
   });
 
-  it('returns null quiz when no quiz scenes exist', async () => {
-    const result = await summarizeScenes([slide('s1', 0)], async () => ({}));
-    expect(result.quiz).toBeNull();
-  });
-
-  it('aggregates quiz answers across multiple quiz scenes', async () => {
-    const scenes = [
-      quizScene('q1', 0, [choiceQ('qa', ['a']), choiceQ('qb', ['b'])]),
-      quizScene('q2', 1, [choiceQ('qc', ['a'])]),
-    ];
-    const answers: Record<string, Record<string, string | string[]>> = {
-      q1: { qa: 'a', qb: 'a' },
-      q2: { qc: 'a' },
-    };
-    const result = await summarizeScenes(scenes, async (sceneId) => answers[sceneId] ?? {});
-    expect(result.quiz).toEqual({ correct: 2, total: 3, pct: Math.round((2 / 3) * 100) });
-    expect(result.countsByType.quiz).toBe(2);
-  });
-
-  it('returns null quiz when quiz scenes exist but have no gradeable questions', async () => {
-    const saOnly = quizScene('q1', 0, [
-      {
-        id: 'sa',
-        type: 'short_answer',
-        question: 'x',
-        answer: [],
-        hasAnswer: false,
-      },
-    ]);
-    const result = await summarizeScenes([saOnly], async () => ({}));
-    expect(result.quiz).toBeNull();
-    expect(result.countsByType.quiz).toBe(1);
-  });
-
-  it('treats missing answers as incorrect (not skipped)', async () => {
-    const scenes = [quizScene('q1', 0, [choiceQ('qa', ['a']), choiceQ('qb', ['b'])])];
-    const result = await summarizeScenes(scenes, async () => ({}));
-    expect(result.quiz).toEqual({ correct: 0, total: 2, pct: 0 });
-  });
-
-  it('omits quiz scenes whose authoritative answers are unavailable', async () => {
-    const scenes = [
-      quizScene('unavailable', 0, [choiceQ('qa', ['a'])]),
-      quizScene('available', 1, [choiceQ('qb', ['b'])]),
-    ];
-
-    const result = await summarizeScenes(scenes, async (sceneId) => {
-      if (sceneId === 'unavailable') throw new Error('storage unavailable');
-      return { qb: 'b' };
+  it('counts every graded question, written answers too, but none left ungraded', () => {
+    const scenes = [quizScene('q1', 0), quizScene('q2', 1), quizScene('q3', 2)];
+    const result = summarizeScenes(
+      scenes,
+      attempts({
+        q1: ['correct', 'ungraded'],
+        q2: ['correct', 'incorrect'],
+        q3: ['incorrect'],
+      }),
+    );
+    expect(result).toEqual({
+      countsByType: { quiz: 3 },
+      quiz: { correct: 2, total: 4, pct: 50 },
+      unattemptedQuizIds: [],
+      firstWrongQuizId: 'q2',
     });
+  });
 
-    expect(result.quiz).toEqual({ correct: 1, total: 1, pct: 100 });
+  it('has no score when nothing could be graded', () => {
+    const result = summarizeScenes([quizScene('q1', 0)], attempts({ q1: ['ungraded'] }));
+    expect(result).toMatchObject({ quiz: null, unattemptedQuizIds: [], firstWrongQuizId: null });
+  });
+
+  it('counts a quiz nobody handed in as unattempted, not as wrong', () => {
+    const scenes = [quizScene('q1', 0), quizScene('q2', 1), quizScene('q3', 2)];
+    const result = summarizeScenes(scenes, attempts({ q2: 'answering', q3: 'grading' }));
+    expect(result.quiz).toBeNull();
+    expect(result.unattemptedQuizIds).toEqual(['q1', 'q2']);
+    expect(result.firstWrongQuizId).toBeNull();
+  });
+
+  it('says nothing about quizzes whose attempts could not be read', () => {
+    const result = summarizeScenes([quizScene('q1', 0)], undefined);
+    expect(result).toMatchObject({ quiz: null, unattemptedQuizIds: [] });
   });
 });

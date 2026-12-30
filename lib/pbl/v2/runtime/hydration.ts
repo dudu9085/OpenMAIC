@@ -3,10 +3,10 @@ import type { RuntimeRecord } from '@openmaic/dsl';
 import { isEqual } from 'lodash';
 
 import { getLearnerKey } from '@/lib/runtime/learner-key';
-import { getRuntimeStore } from '@/lib/runtime/store';
 import { withRuntimeStorageSharedLockUntilSettled } from '@/lib/utils/chat-storage-lock';
 import type { Scene } from '@/lib/types/stage';
-import type { PBLProjectV2 } from '@/lib/pbl/v2/types';
+import { resolvePBLContent } from '@/lib/pbl/legacy/read';
+import { hasPBLProjectV2Containers, type PBLProjectV2 } from '@/lib/pbl/v2/types';
 import {
   ensurePBLRuntimeSession,
   PBL_HYDRATION_DRAIN_BARRIER_TIMEOUT_MS,
@@ -29,7 +29,7 @@ export interface HydratePBLProjectArgs {
   stageId: string;
   sceneId: string;
   project: PBLProjectV2;
-  store?: RuntimeStore;
+  store: RuntimeStore;
   kv?: KVStore;
   learnerKey?: string;
 }
@@ -165,9 +165,11 @@ function preserveDocumentTransients(
   };
 }
 
-function documentContainsLearnerState(project: PBLProjectV2): boolean {
-  const baseline = stripToDesignTemplate(project);
-  return !isEqual(extractLearnerState(project), extractLearnerState(baseline));
+export function documentContainsLearnerState(project: unknown): boolean {
+  if (!hasPBLProjectV2Containers(project)) return false;
+  const validProject = project as PBLProjectV2;
+  const baseline = stripToDesignTemplate(validProject);
+  return !isEqual(extractLearnerState(validProject), extractLearnerState(baseline));
 }
 
 function hasWriteCutoverSnapshot(records: readonly RuntimeRecord[]): boolean {
@@ -178,10 +180,11 @@ function hasWriteCutoverSnapshot(records: readonly RuntimeRecord[]): boolean {
 }
 
 export async function synchronizePBLProjectRuntime(args: HydratePBLProjectArgs): Promise<void> {
+  // Whose project this is, asked before waiting for the lock.
+  const learnerKey = args.learnerKey ?? (await getLearnerKey(args.kv));
   await withRuntimeStorageSharedLockUntilSettled(async () => {
     const kv = args.kv ?? getDefaultKv();
-    const learnerKey = args.learnerKey ?? (await getLearnerKey(kv));
-    const store = args.store ?? getRuntimeStore();
+    const { store } = args;
     const transactionKey = `${args.stageId}:${args.sceneId}:${learnerKey}`;
 
     await withPBLRuntimeTransaction(store, transactionKey, () =>
@@ -233,8 +236,8 @@ export async function hydratePBLProjectFromRuntime(
 ): Promise<HydratePBLProjectResult> {
   return withRuntimeStorageSharedLockUntilSettled(async () => {
     const kv = args.kv ?? getDefaultKv();
-    const learnerKey = args.learnerKey ?? (await getLearnerKey(kv));
-    const store = args.store ?? getRuntimeStore();
+    const learnerKey = args.learnerKey ?? (await getLearnerKey(args.kv));
+    const { store } = args;
     const transactionKey = `${args.stageId}:${args.sceneId}:${learnerKey}`;
 
     return withPBLRuntimeTransaction(store, transactionKey, () =>
@@ -327,19 +330,24 @@ export async function hydratePBLProjectFromRuntime(
 export async function hydratePBLScenesFromRuntime(
   stageId: string,
   scenes: readonly Scene[],
-  options: Pick<HydratePBLProjectArgs, 'store' | 'kv' | 'learnerKey'> = {},
+  options?: Pick<HydratePBLProjectArgs, 'store' | 'kv' | 'learnerKey'>,
 ): Promise<Scene[]> {
+  // The classroom loads design only. Looking at a course must never drain,
+  // backfill or repair its learner log, even before a project is opened.
+  if (!options?.store) return [...scenes];
   return Promise.all(
     scenes.map(async (scene) => {
       const content = scene.content;
-      if (content.type !== 'pbl' || !content.projectV2) {
+      if (content.type !== 'pbl') {
         return scene;
       }
+      const resolved = resolvePBLContent(content);
+      if (resolved.kind !== 'v2') return scene;
       try {
         const result = await hydratePBLProjectFromRuntime({
           stageId,
           sceneId: scene.id,
-          project: content.projectV2,
+          project: resolved.projectV2,
           store: options.store,
           kv: options.kv,
           learnerKey: options.learnerKey,
@@ -352,7 +360,7 @@ export async function hydratePBLScenesFromRuntime(
           },
         } as Scene;
       } catch (error) {
-        if (!documentContainsLearnerState(content.projectV2)) {
+        if (!documentContainsLearnerState(resolved.projectV2)) {
           throw error;
         }
         if (process.env.NODE_ENV !== 'production') {

@@ -29,13 +29,56 @@ nothing.
 | `action.ts`   | The playback verb set: `Action` and all variants (spotlight, laser, speech, the `Wb*` whiteboard family, `play_video`, `discussion`, and the `widget_*` interaction actions), `ActionType`, the frozen `ACTION_TYPES` set + `isActionType` guard, the `FIRE_AND_FORGET_ACTIONS` / `SLIDE_ONLY_ACTIONS` / `SYNC_ACTIONS` category lists, plus the `PercentageGeometry` overlay type. |
 | `guards.ts`   | Pure discriminant type-guards (`isTextElement`, …) and `PPT_ELEMENT_TYPES`. |
 | `validate.ts` | Pure, zero-dep structural validators — `validateStage` / `validateScene` / `validateAction` returning an error-collecting `ValidationResult`. |
+| `edit-rules.ts` | Shared limits for values an edit writes: per-type minimum resize sizes (`ELEMENT_MIN_SIZE`, `elementMinSize`), style and image filter ranges, `AUTOMATED_EDIT_LIMITS` for agents and scripts, `elementEditRanges` (the fields a type has, with their ranges), `checkEditRange` / `describeEditRange`, `autoSizedDimension`, and the angle normalizers `normalizeRotation` / `normalizeGradientRotation` / `normalizeHueRotation`. Validity rules for stored documents live in the schema annotations in `slides.ts`. |
 | `normalize.ts` | Pure, zero-dep defaulters — `normalizeElement` / `normalizeSlide` / `normalizeScene` / `normalizeStage` and the canonical `ELEMENT_DEFAULTS`. Fills required-field defaults, derives geometry, fails loud on malformed input; the repair counterpart to `validate*`. `normalizeSlideWith({ onInvalid: 'drop', onDropped })` builds a map-safe `normalizeSlide` variant so producers normalizing wild-world input (imported decks, model output) can degrade per element instead of failing the document; `normalizeSlide` itself stays unary (`slides.map(normalizeSlide)` keeps working). |
+| `asset-manifest.ts` | Pure document asset enumeration: `enumerateAssetManifest`, `AssetManifest`, entry kinds and optional caller-supplied metadata enrichment. |
+| `slide-media-slots.ts` | Canonical read-only role descriptors for every media-bearing slide slot. |
+| `math-render.ts` | `safeKatexOptions`: hardened KaTeX/Temml render options (formula-defined macros disabled, `trust: false`, pinned `maxExpand`). Every math render in the SDK family and the app merges these into its own options. |
 | `version.ts`  | Serialized-contract version + migration registry: `DSL_VERSION`, the `DSL_MIGRATIONS` ladder, and the pure `migrate` / `dslVersionOf` / `needsMigration` runner. |
 
 ```ts
 import type { Slide, PPTElement, Action } from '@openmaic/dsl';
 import { isTextElement, DSL_VERSION, SYNC_ACTIONS } from '@openmaic/dsl';
 ```
+
+## Asset manifest (0.10)
+
+`enumerateAssetManifest(document, options?)` is the standard, IO-free answer to
+which asset references a stage document touches. It walks stage whiteboards,
+scene canvases, scene whiteboards, speech actions, and video-manifest keys. It
+recognizes slide backgrounds; image, audio, and video sources; video
+`mediaRef`s and posters; and speech `audioId`s.
+
+```ts
+import {
+  enumerateAssetManifest,
+  type AssetManifest,
+  type AssetManifestMetadata,
+} from '@openmaic/dsl';
+
+const manifest: AssetManifest = enumerateAssetManifest(document, {
+  metadata(ref, kind): AssetManifestMetadata | undefined {
+    return metadataAlreadyKnownByTheCaller(ref, kind);
+  },
+});
+```
+
+`manifest.entries` contains one entry per distinct `(ref, kind)` pair in
+first-occurrence document order. If one ref appears in several roles, each role
+gets its own entry; the first occurrence of each pair fixes its deterministic
+ordering slot without losing ownership information.
+Optional metadata (`byteSize`, `mimeType`, `durationSeconds`, `voice`, and
+`prompt`) is copied from the callback once per distinct `(ref, kind)` pair. The enumerator
+itself performs no IO and never mutates the document. The callback is an
+explicit caller boundary: it may consult caller-owned state, but it must not
+mutate the document.
+
+`manifest.referenceCounts` counts logical owners, not raw slots. A video
+element using the same ref in both `src` and `mediaRef` is one owner; its poster
+is separate. Owner keys use traversal positions rather than user-controlled
+scene, slide, element, or action IDs, so duplicate IDs do not collapse distinct
+owners. Consumers deciding whether bytes may be replaced in place should use
+these counts instead of rebuilding an ID-keyed walk.
 
 ## Runtime layer (schema + validators + normalizers)
 
@@ -91,6 +134,12 @@ third zero-dependency `normalize*` family repairs a document to satisfy them:
    (a line's `start` / `end`, a shape's `viewBox` / `path`), and **fail loud** on
    a present-but-wrong-typed field — returning a fully-defaulted document that
    then satisfies the validators. Pure and non-mutating; idempotent.
+
+   Tables must contain an array of cell arrays, object cells whose non-null text
+   is a string, and finite numeric column widths. Malformed table structure
+   throws rather than guessing row layout; producers can use the existing
+   `normalizeSlideWith({ onInvalid: 'drop', onDropped })` policy to omit and
+   report the invalid element while retaining the rest of the slide.
 
    The *static* defaults (`ELEMENT_DEFAULTS`) are the single source of truth and
    also ride out on the JSON Schema as `@default` annotations (so non-TS
@@ -151,6 +200,13 @@ validators did not change any serialized shape, so the current on-disk shape
 already *is* `0.1.0`. The entry wires the pipeline end to end and gives real
 documents a version to migrate forward from; the first real transform is
 appended (and `DSL_VERSION` bumped) when the serialized shape first changes.
+
+Promoting `interactive` and `pbl` into the contract does **not** bump
+`DSL_VERSION`: it widens accepted content without changing stored bytes or the
+meaning of an existing field. This follows the additive-field precedent in
+the `GeneratedAgentConfig` compatibility note in `stage.ts`; schema-pinned
+consumers still need the new package version to accept documents carrying the
+newly described shapes.
 
 Which aggregate carries the `dslVersion` field — a whole `Stage`, a single Scene
 row, or a bundle — is left to the store that first consumes this pipeline; the
@@ -234,8 +290,9 @@ of the slide types:
 - [x] Bring the `Action` playback verb set into the DSL (`action.ts`); the
       widget interaction actions graduated into the contract once they decoupled
       from widget configs, so the standard `Action` union now covers them too.
-      `Scene<TAction>` defaults to that union; PBL configs and the app's richer
-      content kinds still plug in via `Scene`'s generics.
+      `Scene<TAction>` defaults to that union.
+- [x] Promote interactive and PBL content into the persisted contract, with a
+      minimal widget-config extension point and the PBL design/seed skeleton.
 - [x] Activate the migration registry: `version.ts` ships the `DSL_MIGRATIONS`
       ladder and a pure `migrate` runner (idempotent, forward-compatible,
       fail-loud), no longer a stub. See **Version & migration** above.
@@ -247,8 +304,8 @@ of the slide types:
 
 ### Stage / Scene split
 
-`stage.ts` owns the **universal lesson skeleton**: `Stage`, the discriminated
-`SceneContent` (`SlideContent | QuizContent`), and a generic
+`stage.ts` owns the **universal lesson skeleton**: `Stage`, the compatibility
+default `SceneContent` (`SlideContent | QuizContent`), and a generic
 
 ```ts
 interface Scene<TAction = Action, TContent extends { type: SceneType } = SlideContent | QuizContent>
@@ -256,20 +313,22 @@ interface Scene<TAction = Action, TContent extends { type: SceneType } = SlideCo
 
 `TAction` defaults to the contract's standard `Action` union (defined in
 `action.ts`), so a scene carries playback actions out of the box; skeleton-only
-consumers that reject actions opt out with `Scene<never, …>`. Apps widen the
-content union (and, if they add their own actions, the action union) by
-injecting their own types:
+consumers that reject actions opt out with `Scene<never, …>`. `InteractiveContent`
+and `PBLContent` are contract-owned and compose into concrete scene unions through
+the generic; apps may also specialize widget configs and action unions:
 
 ```ts
-import type { Scene, Action } from '@openmaic/dsl';
-type AppScene = Scene<Action, SlideContent | QuizContent | InteractiveContent | PBLContent>;
+import type { Action, InteractiveContent, PBLContent, Scene, SceneContent, WidgetConfigBase } from '@openmaic/dsl';
+interface AppWidgetConfig extends WidgetConfigBase { featurePayload?: unknown }
+type AppContent = SceneContent | InteractiveContent<AppWidgetConfig> | PBLContent;
+type AppScene = Scene<Action, AppContent>;
 ```
 
-Widget *configs* (`WidgetType` / `WidgetConfig`) and `PBLProjectConfig` remain
-out of scope here — they're faster-moving product surfaces that stay app-side
-and plug in via `Scene`'s generics. The widget *actions* (`widget_highlight`,
-`widget_setState`, …), by contrast, are config-free playback verbs and live in
-`action.ts` with the rest of the `Action` union.
+The contract owns `WidgetType`, the minimal `WidgetConfigBase`,
+`InteractiveContent`, `PBLContent`, and the design-time `PBLProject` plus its
+canonical planner-seeded skeleton. Rich per-widget payloads and PBL learner
+runtime overlays stay app-side. The widget actions (`widget_highlight`,
+`widget_setState`, …) remain config-free playback verbs in `action.ts`.
 
 ## Divergence reconciled (seed provenance)
 
@@ -313,3 +372,59 @@ pnpm --filter @openmaic/dsl test
 MIT, matching the rest of the family (`@openmaic/dsl`, `@openmaic/importer`,
 `@openmaic/renderer`) and the OpenMAIC root, so the license policy is uniform
 across the SDK.
+
+### Current course issues
+
+`collectCourseIssues({ scenes }, context?)` is a pure, read-only inspection of the
+current course. It reports `speech-without-audio`, `media-not-generated`,
+`dangling-cue`, and the existing empty-action/speech/discussion and unbound-cue
+lint. Each issue has a stable, opaque `id` derived from its kind and document
+target (scene, action/element, and containing slide for media). IDs survive text
+edits and reordering; fixing the cause removes the issue when recomputed. No
+issue list is persisted. Phase 1 reports these document-derived issues as warnings:
+a placeholder alone cannot tell whether generation is still pending or failed.
+Structural `validateScene` validation remains separate.
+
+A valid speech `audioId` or non-invalidated legacy `audioUrl` counts as audio.
+Pass `context.narrationEnabled: false` when the workspace cannot generate server
+narration (TTS off, unassigned or browser-native); only `speech-without-audio` is
+omitted, and other content lint remains visible. With no context, the collector
+inspects missing narration by default.
+
+The browser can provide `context.hasLegacyAudio(scene, action)` using its legacy
+cache resolver and ownership checks. For eligible legacy actions (nonempty ID,
+no current audio reference, audio not invalidated), unknown browser evidence
+adds the structured `evidence: 'local-audio-unchecked'` discriminator. Consumers
+can localize it; it is not a user-facing English message. Confirmed missing or
+ineligible legacy audio carries no such evidence. These checks inspect
+references, not asset availability or provider health.
+
+Phase 1 of RFC #1899 deliberately adds no persisted silence marker: current
+course documents cannot distinguish deliberately silent speech from missing
+narration. When server narration is enabled, such speech remains a warning
+pending the RFC decision. Runtime failures, run-derived reasons, the issues list
+and agent repair entry point are later phases.
+
+### Slide text sizing
+
+The stored width and height remain the frame. A trusted slide writer may set
+`autoHeight: true` on ordinary unrotated horizontal free text. Absence protects
+the existing height. Remove the property when the user fixes that axis, even
+at its current value. A one-time estimate does not grant ongoing permission.
+
+Text and labeled shapes may carry `textOverflow`, with finite nonnegative
+`left`, `top`, `right`, and `bottom` distances in local logical pixels. A
+measured zero on all sides differs from a missing measurement. The `key`
+format is `v1:` followed by 64 lowercase hexadecimal digits. Only use the
+record if its provenance is trusted and its key matches the final layout
+inputs and rendering environment. A key alone cannot establish provenance.
+Use `stripImportedSizing` for external elements before accepting them. Opening
+an old document does not require a measurement or a document version change.
+
+The generated scene schema checks structure and conditions on the frame
+(horizontal, zero rotation, no group) and requires a non-blank shape label
+for extents. TypeScript alone does not check those conditions. Run
+`validateScene` at runtime as well. It checks sizing on historical scenes
+without requiring unrelated legacy fields to match the full current schema.
+JSON cannot encode non-finite numbers. Reject them before serialization.
+Neither check verifies visible glyphs, authorship or freshness of a key.

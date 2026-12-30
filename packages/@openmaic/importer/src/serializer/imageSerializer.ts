@@ -9,9 +9,10 @@ import { resolveMediaToUrl } from '../utils/mediaWebConvert';
 import { lineStyleToBorder } from './borderMapper';
 import type { Image, Video, Audio } from '../adapter/types';
 import { getMimeType, resolveMediaPath, toDataUrl } from '../utils/media';
-import { isAllowedExternalUrl } from '../utils/urlSafety';
+import { resolveHyperlink } from './hyperlink';
 import { resolveColor } from './StyleResolver';
 import { hexToRgb } from '../utils/color';
+import { applyDuotoneToDataUrl } from './imageDuotone';
 
 const PX_TO_PT = 0.75;
 
@@ -163,29 +164,6 @@ function resolveSoftEdgePx(node: PicNodeData): number | undefined {
 }
 
 /**
- * Resolve image-level hyperlink from hlinkClick on cNvPr.
- * Mirrors link resolution logic in ShapeRenderer / ImageRenderer.
- */
-function resolvePicLink(node: PicNodeData, ctx: RenderContext): string | undefined {
-  const h = node.hlinkClick;
-  if (!h) return undefined;
-  const { action, rId } = h;
-  if (action === 'ppaction://hlinksldjump' && rId) {
-    const rel = ctx.slide.rels.get(rId);
-    if (rel) {
-      const match = rel.target.match(/slide(\d+)\.xml/i);
-      if (match) return `#slide-${match[1]}`;
-    }
-  } else if (rId) {
-    const rel = ctx.slide.rels.get(rId);
-    if (rel && rel.targetMode === 'External' && isAllowedExternalUrl(rel.target)) {
-      return rel.target;
-    }
-  }
-  return undefined;
-}
-
-/**
  * Resolve overall image opacity from OOXML blip alpha modifiers.
  * Same logic as ImageRenderer.resolveBlipOpacity:
  * - alphaModFix amt="N"
@@ -322,15 +300,17 @@ function applyExtLstImageEffectsToFilters(
 async function resolveMediaUrl(
   rId: string | undefined,
   ctx: RenderContext,
+  embeddedOnly = false,
 ): Promise<string | undefined> {
   if (!rId) return undefined;
 
   const rel = ctx.slide.rels.get(rId);
   if (!rel) return undefined;
+  if (embeddedOnly && rel.targetMode === 'External') return undefined;
 
   // Check if target is an external URL
   if (rel.target.startsWith('http://') || rel.target.startsWith('https://')) {
-    return rel.target;
+    return embeddedOnly ? undefined : rel.target;
   }
 
   // Resolve from embedded media
@@ -338,7 +318,21 @@ async function resolveMediaUrl(
   const data = ctx.presentation.media.get(mediaPath);
   if (!data) return undefined;
 
-  return resolveMediaToUrl(mediaPath, data, 'blob', ctx.mediaUrlCache);
+  return resolveMediaToUrl(mediaPath, data, {
+    mediaMode: 'blob',
+    mediaUrlCache: ctx.mediaUrlCache,
+  });
+}
+
+async function resolvePictureMediaUrl(
+  node: PicNodeData,
+  ctx: RenderContext,
+): Promise<string | undefined> {
+  // A legacy link can exist but point at NULL or a missing file. Only choose
+  // the embedded reference after resolving actual bytes; otherwise try the link.
+  return (
+    (await resolveMediaUrl(node.embeddedMediaRId, ctx, true)) ?? resolveMediaUrl(node.mediaRId, ctx)
+  );
 }
 
 /**
@@ -350,8 +344,7 @@ async function renderVideo(
   order: number,
   box: { left: number; top: number; width: number; height: number },
 ): Promise<Video> {
-  // Try to get video URL from mediaRId
-  const videoUrl = await resolveMediaUrl(node.mediaRId, ctx);
+  const videoUrl = await resolvePictureMediaUrl(node, ctx);
 
   // Also try to show poster image from blipEmbed
   let posterUrl: string | undefined;
@@ -361,13 +354,13 @@ async function renderVideo(
       const mediaPath = resolveMediaPath(rel.target);
       const data = ctx.presentation.media.get(mediaPath);
       if (data && !isUnsupportedFormat(mediaPath)) {
-        posterUrl = await resolveMediaToUrl(mediaPath, data, ctx.mediaMode, ctx.mediaUrlCache);
+        posterUrl = await resolveMediaToUrl(mediaPath, data, ctx);
       }
     }
   }
 
   const blob = videoUrl || undefined;
-  const src = posterUrl ?? videoUrl ?? undefined;
+  const src = posterUrl;
 
   return {
     type: 'video',
@@ -387,7 +380,7 @@ async function renderAudio(
   order: number,
   box: { left: number; top: number; width: number; height: number },
 ): Promise<Audio> {
-  const audioUrl = await resolveMediaUrl(node.mediaRId, ctx);
+  const audioUrl = await resolvePictureMediaUrl(node, ctx);
   const blob = audioUrl || '';
   // TODO: optional cover image from blipEmbed
 
@@ -418,12 +411,32 @@ function bytesToDataUrl(bytes: Uint8Array, mediaPath: string): string {
   return toDataUrl(base64, getMimeType(mediaPath));
 }
 
+/**
+ * Load a data-URL image, resolving to `null` when it can't be decoded.
+ * Server-side DOM shims (linkedom) never fire `load`/`error`, which would hang the import,
+ * so prefer `decode()` and fall back to a timeout when absent.
+ */
 function loadImageElement(dataUrl: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = document.createElement('img');
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
+    let settled = false;
+    const finish = (value: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
     img.src = dataUrl;
+    if (typeof img.decode === 'function') {
+      img
+        .decode()
+        .then(() => finish(img))
+        .catch(() => finish(null));
+    } else {
+      // No decode(): give load/error a short window, then resolve null (shims fire neither).
+      setTimeout(() => finish(null), 250);
+    }
   });
 }
 
@@ -440,7 +453,7 @@ async function applyClrChange(
   const clrFromNode = clrChange.child('clrFrom');
   const clrToNode = clrChange.child('clrTo');
   if (!clrFromNode.exists() || !clrToNode.exists()) {
-    return resolveMediaToUrl(mediaPath, mediaData, ctx.mediaMode, ctx.mediaUrlCache);
+    return resolveMediaToUrl(mediaPath, mediaData, ctx);
   }
 
   const fromColor = resolveColor(clrFromNode, ctx);
@@ -454,7 +467,7 @@ async function applyClrChange(
     const dataUrl = bytesToDataUrl(bytes, mediaPath);
     const img = await loadImageElement(dataUrl);
     if (!img) {
-      return resolveMediaToUrl(mediaPath, mediaData, ctx.mediaMode, ctx.mediaUrlCache);
+      return resolveMediaToUrl(mediaPath, mediaData, ctx);
     }
 
     const canvas = document.createElement('canvas');
@@ -462,7 +475,7 @@ async function applyClrChange(
     canvas.height = img.height;
     const c2d = canvas.getContext('2d');
     if (!c2d) {
-      return resolveMediaToUrl(mediaPath, mediaData, ctx.mediaMode, ctx.mediaUrlCache);
+      return resolveMediaToUrl(mediaPath, mediaData, ctx);
     }
 
     c2d.drawImage(img, 0, 0);
@@ -486,7 +499,7 @@ async function applyClrChange(
     c2d.putImageData(imageData, 0, 0);
     return canvas.toDataURL('image/png');
   } catch {
-    return resolveMediaToUrl(mediaPath, mediaData, ctx.mediaMode, ctx.mediaUrlCache);
+    return resolveMediaToUrl(mediaPath, mediaData, ctx);
   }
 }
 
@@ -522,11 +535,18 @@ async function renderImage(
   const blip = blipFill.exists() ? blipFill.child('blip') : node.source.child('__none__');
   const clrChange = blip.exists() ? blip.child('clrChange') : node.source.child('__none__');
 
+  const duotone = blip.child('duotone');
+  // SVG image filters need self-contained media, including when the caller uses
+  // blob URLs or uploads the media.
+  const mediaCtx = duotone.exists()
+    ? { ...ctx, mediaMode: 'base64' as const, uploadMedia: undefined }
+    : ctx;
   if (clrChange.exists()) {
-    src = await applyClrChange(data, mediaPath, clrChange, ctx);
+    src = await applyClrChange(data, mediaPath, clrChange, mediaCtx);
   } else {
-    src = await resolveMediaToUrl(mediaPath, data, ctx.mediaMode, ctx.mediaUrlCache);
+    src = await resolveMediaToUrl(mediaPath, data, mediaCtx);
   }
+  src = applyDuotoneToDataUrl(src, duotone, ctx);
 
   return buildImage(node, ctx, order, box, src, buildImageFilters(node));
 }
@@ -570,7 +590,7 @@ function buildImage(
   }
 
   const geom = resolvePresetGeom(node);
-  const link = resolvePicLink(node, ctx);
+  const link = resolveHyperlink(node.hlinkClick, ctx);
   const softEdge = resolveSoftEdgePx(node);
 
   // Blip opacity (alphaModFix / alphaMod / alphaOff) — same as ImageRenderer.resolveBlipOpacity.
@@ -638,6 +658,15 @@ export async function pictureToElement(
 
   if (node.isAudio) {
     return renderAudio(node, ctx, order, box);
+  }
+
+  // p14:media is shared by audio and video. When legacy markers are absent,
+  // infer the kind from the embedded target rather than treating all media as video.
+  const embeddedRel = node.embeddedMediaRId && ctx.slide.rels.get(node.embeddedMediaRId);
+  if (embeddedRel) {
+    const mime = getMimeType(embeddedRel.target);
+    if (mime.startsWith('video/')) return renderVideo(node, ctx, order, box);
+    if (mime.startsWith('audio/')) return renderAudio(node, ctx, order, box);
   }
 
   return renderImage(node, ctx, order, box);

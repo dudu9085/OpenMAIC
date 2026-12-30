@@ -1,17 +1,18 @@
 'use client';
 
-import Canvas from './Canvas';
-import type { StageMode } from '@/lib/types/stage';
-import { PlaybackScreenCanvas } from './ScreenCanvas';
+import type { PPTElementLink } from '@openmaic/dsl';
+import { RendererScreenCanvas } from './RendererScreenCanvas';
 
-/**
- * Slide Editor - wraps Canvas with SceneProvider
- */
-export function SlideEditor({ mode }: { readonly mode: StageMode }) {
+/** Classroom playback canvas for a slide scene. */
+export function SlideEditor({
+  onLinkClick,
+}: {
+  readonly onLinkClick?: (link: PPTElementLink) => void;
+}) {
   return (
     <div className="flex flex-col h-full">
       <div className="flex-1 overflow-hidden">
-        {mode === 'autonomous' ? <Canvas /> : <PlaybackScreenCanvas />}
+        <RendererScreenCanvas onLinkClick={onLinkClick} />
       </div>
     </div>
   );

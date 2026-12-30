@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { ESLint } from 'eslint';
 
 /**
@@ -48,6 +48,7 @@ const GUARDED_PATHS = [
   'components/probe',
   'packages/@openmaic/renderer/src/probe',
   'packages/@openmaic/storage/src/probe',
+  'packages/@openmaic/generation/src/probe',
   'lib/choreography/probe',
   'lib/video-export/probe',
   'scripts/probe',
@@ -60,6 +61,11 @@ const EXTENSIONS = ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'] as const;
 
 const eslint = new ESLint({ cwd: process.cwd() });
 
+beforeAll(async () => {
+  // Load the real config/plugins as setup, not inside the first matrix case.
+  await eslint.calculateConfigForFile('lib/server/probe.ts');
+});
+
 async function errorsFor(filePath: string, code: string): Promise<string[]> {
   // A path ESLint would ignore (build output, vendored trees) returns no result;
   // treat that as "not covered" so an ignored path can never look like a pass.
@@ -69,6 +75,9 @@ async function errorsFor(filePath: string, code: string): Promise<string[]> {
 }
 
 describe('LLM entry-point lint guard — coverage matrix', () => {
+  // Every case runs the real eslint over every guarded path, which is tens of
+  // full lint passes per test; on a loaded machine that is minutes of work,
+  // not milliseconds, so the suite carries its own budget.
   for (const [form, code] of Object.entries(BYPASS_FORMS)) {
     for (const ext of EXTENSIONS) {
       // A namespace or named import of a value is not valid in a .cjs/.mjs mix
@@ -104,6 +113,7 @@ describe('LLM entry-point lint guard — coverage matrix', () => {
     for (const filePath of [
       'packages/@openmaic/renderer/src/probe.ts',
       'packages/@openmaic/storage/src/probe.ts',
+      'packages/@openmaic/generation/src/probe.ts',
       'lib/choreography/probe.ts',
     ]) {
       const errors = await errorsFor(filePath, hostPathImport);
@@ -116,4 +126,29 @@ describe('LLM entry-point lint guard — coverage matrix', () => {
     const choreographyErrors = await errorsFor('lib/choreography/probe.ts', reactImport);
     expect(choreographyErrors).toContain('no-restricted-imports');
   });
-});
+
+  it('allows the shared geometry leaf without opening generation to app or browser packages', async () => {
+    for (const filePath of [
+      'packages/@openmaic/generation/src/probe.ts',
+      'packages/@openmaic/generation/test/probe.ts',
+    ]) {
+      for (const code of [
+        "import { validateSvgPath } from '@openmaic/geometry'; export { validateSvgPath };",
+        "export { validateSvgPath } from '@openmaic/geometry';",
+        "export * from '@openmaic/geometry';",
+      ])
+        expect(await errorsFor(filePath, code), filePath).toEqual([]);
+      for (const moduleName of [
+        'react',
+        '@openmaic/renderer',
+        '@openmaic/geometry-other',
+        '@/lib/export/qr-png',
+      ]) {
+        expect(
+          await errorsFor(filePath, `import '${moduleName}'; export const a = 1;`),
+          `${filePath}: ${moduleName}`,
+        ).toContain('no-restricted-syntax');
+      }
+    }
+  });
+}, 120_000);

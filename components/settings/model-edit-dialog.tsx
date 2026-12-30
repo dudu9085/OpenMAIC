@@ -1,125 +1,111 @@
 'use client';
 
-import { useState, useCallback, useEffect } from 'react';
+import { type ReactNode, useState, useCallback, useEffect } from 'react';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Sparkles, Wrench, Zap, Loader2, CheckCircle, XCircle } from 'lucide-react';
+import { Switch } from '@/components/ui/switch';
+import { Loader2, CheckCircle, XCircle } from 'lucide-react';
 import { useI18n } from '@/lib/hooks/use-i18n';
-import type { EditingModel } from '@/lib/types/settings';
-import type { ProviderId } from '@/lib/ai/providers';
+import { ProviderFailure } from './server-settings';
+import { testProvider } from '@/lib/model-settings/provider-checks';
 import { cn } from '@/lib/utils';
-import { createVerifyModelRequest } from './utils';
 
 interface ModelEditDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  editingModel: EditingModel | null;
-  setEditingModel: (model: EditingModel | null) => void;
-  onSave: () => void;
-  onAutoSave?: () => void; // Auto-save on blur
-  providerId: ProviderId;
-  apiKey: string;
-  baseUrl?: string;
-  providerType?: string;
-  requiresApiKey?: boolean;
-  isServerConfigured?: boolean;
+  /** The model id being edited ('' for a new model). */
+  modelId: string;
+  isNew: boolean;
+  /** The saved provider, for testing the model; undefined until the service is saved. */
+  providerId?: string;
+  /** The context window declared for this model, if any. */
+  contextWindow?: number;
+  /** Opt-in vision flag declared for this model, if any. */
+  vision?: boolean;
+  /** Effective vision capability shown when editing an existing model without an explicit flag. */
+  effectiveVision?: boolean;
+  onSave: (modelId: string, contextWindow?: number, vision?: boolean) => void | Promise<void>;
 }
 
+/** A context-window input as a positive integer, or undefined when left empty. */
+function parseContextWindow(text: string): number | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const value = Number(trimmed);
+  return Number.isInteger(value) && value > 0 ? value : Number.NaN;
+}
+
+/**
+ * Add or edit a model of a language model service: its id, an optional
+ * declared context window, an opt-in vision flag for models not in the
+ * built-in catalogue, and a test of it on the server. A model's name and
+ * remaining capabilities come from the built-in catalogue, which still wins
+ * when it knows the model.
+ */
 export function ModelEditDialog({
   open,
   onOpenChange,
-  editingModel,
-  setEditingModel,
-  onSave,
-  onAutoSave,
+  modelId,
+  isNew,
   providerId,
-  apiKey,
-  baseUrl,
-  providerType,
-  requiresApiKey,
-  isServerConfigured,
+  contextWindow,
+  vision,
+  effectiveVision,
+  onSave,
 }: ModelEditDialogProps) {
   const { t } = useI18n();
+  const [id, setId] = useState(modelId);
+  const [contextWindowText, setContextWindowText] = useState(
+    contextWindow !== undefined ? String(contextWindow) : '',
+  );
+  const [supportsVision, setSupportsVision] = useState(vision ?? effectiveVision ?? false);
+  const [visionTouched, setVisionTouched] = useState(false);
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
-  const [testMessage, setTestMessage] = useState('');
+  const [testMessage, setTestMessage] = useState<ReactNode>('');
 
-  // Reset test status when dialog closes
+  // Start from the model being edited, and reset the test, whenever the dialog opens.
   useEffect(() => {
-    if (!open) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset state when dialog closes
+    if (open) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Reset state when dialog opens
+      setId(modelId);
+      setContextWindowText(contextWindow !== undefined ? String(contextWindow) : '');
+      setSupportsVision(vision ?? effectiveVision ?? false);
+      setVisionTouched(false);
       setTestStatus('idle');
-
       setTestMessage('');
     }
-  }, [open]);
+  }, [open, modelId, contextWindow, vision, effectiveVision]);
 
-  const handleClose = () => {
-    onOpenChange(false);
-    setEditingModel(null);
-  };
+  const parsedContextWindow = parseContextWindow(contextWindowText);
 
   const handleTestModel = useCallback(async () => {
-    if (!editingModel) {
-      return;
-    }
-
+    if (!providerId || !id.trim()) return;
     setTestStatus('testing');
     setTestMessage('');
-
     try {
-      const response = await fetch('/api/verify-model', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          createVerifyModelRequest({
-            providerId,
-            modelId: editingModel.model.id,
-            apiKey,
-            baseUrl,
-            providerType,
-            requiresApiKey,
-          }),
-        ),
-      });
-
-      const data = await response.json();
-
-      if (data.success) {
-        setTestStatus('success');
-        setTestMessage(t('settings.connectionSuccess'));
-      } else {
-        setTestStatus('error');
-        setTestMessage(data.error || t('settings.connectionFailed'));
-      }
-    } catch (_error) {
+      await testProvider(providerId, { capability: 'chat', model: id.trim() });
+      setTestStatus('success');
+      setTestMessage(t('settings.connectionSuccess'));
+    } catch (error) {
       setTestStatus('error');
-      setTestMessage(t('settings.connectionFailed'));
+      setTestMessage(<ProviderFailure error={error} />);
     }
-  }, [editingModel, apiKey, baseUrl, providerId, providerType, requiresApiKey, t]);
+  }, [id, providerId, t]);
 
-  if (!editingModel) return null;
+  const title = isNew ? t('settings.addNewModel') : t('settings.editModel');
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[500px]">
-        <DialogTitle className="sr-only">
-          {editingModel.modelIndex === null ? t('settings.addNewModel') : t('settings.editModel')}
-        </DialogTitle>
+        <DialogTitle className="sr-only">{title}</DialogTitle>
         <DialogDescription className="sr-only">
-          {editingModel.modelIndex === null
-            ? t('settings.addNewModelDescription')
-            : t('settings.editModelDescription')}
+          {isNew ? t('settings.addNewModelDescription') : t('settings.editModelDescription')}
         </DialogDescription>
         <div className="space-y-4">
           <div className="pb-3 border-b">
-            <h2 className="text-lg font-semibold">
-              {editingModel.modelIndex === null
-                ? t('settings.addNewModel')
-                : t('settings.editModel')}
-            </h2>
+            <h2 className="text-lg font-semibold">{title}</h2>
           </div>
 
           {/* Model ID */}
@@ -127,178 +113,55 @@ export function ModelEditDialog({
             <Label>{t('settings.modelId')}</Label>
             <Input
               placeholder={t('settings.modelIdPlaceholder')}
-              value={editingModel.model.id}
+              value={id}
               onChange={(e) => {
-                const newId = e.target.value;
-                const currentName = editingModel.model.name;
-                const currentId = editingModel.model.id;
-
-                // Auto-sync name if it's empty or matches the old ID
-                const shouldSyncName = !currentName || currentName === currentId;
-
-                setEditingModel({
-                  ...editingModel,
-                  model: {
-                    ...editingModel.model,
-                    id: newId,
-                    name: shouldSyncName ? newId : currentName,
-                  },
-                });
-
-                // Reset test status when model ID changes
+                setId(e.target.value);
                 setTestStatus('idle');
                 setTestMessage('');
               }}
-              onBlur={() => onAutoSave?.()}
             />
+            <p className="text-xs text-muted-foreground">
+              {t('settings.serverConfig.modelFromCatalogue')}
+            </p>
           </div>
 
-          {/* Display Name */}
+          {/* Declared context window */}
           <div className="space-y-2">
-            <Label>{t('settings.modelName')}</Label>
+            <Label>{t('settings.contextWindowTokens')}</Label>
             <Input
-              placeholder={t('settings.modelNamePlaceholder')}
-              value={editingModel.model.name}
-              onChange={(e) =>
-                setEditingModel({
-                  ...editingModel,
-                  model: { ...editingModel.model, name: e.target.value },
-                })
-              }
-              onBlur={() => onAutoSave?.()}
+              inputMode="numeric"
+              placeholder={t('settings.contextWindowTokensPlaceholder')}
+              value={contextWindowText}
+              onChange={(e) => setContextWindowText(e.target.value)}
+              aria-invalid={Number.isNaN(parsedContextWindow) || undefined}
+              className="h-8"
             />
+            <p
+              className={cn(
+                'text-xs',
+                Number.isNaN(parsedContextWindow) ? 'text-destructive' : 'text-muted-foreground',
+              )}
+            >
+              {Number.isNaN(parsedContextWindow)
+                ? t('settings.contextWindowInvalid')
+                : t('settings.contextWindowHint')}
+            </p>
           </div>
 
-          {/* Capabilities */}
-          <div className="space-y-2">
-            <Label>{t('settings.modelCapabilities')}</Label>
-            <div className="flex gap-4">
-              <div className="flex items-center space-x-2">
-                <Checkbox
-                  id="cap-vision"
-                  checked={editingModel.model.capabilities?.vision || false}
-                  onCheckedChange={(checked) => {
-                    setEditingModel({
-                      ...editingModel,
-                      model: {
-                        ...editingModel.model,
-                        capabilities: {
-                          ...editingModel.model.capabilities,
-                          vision: checked as boolean,
-                        },
-                      },
-                    });
-                    onAutoSave?.();
-                  }}
-                />
-                <label
-                  htmlFor="cap-vision"
-                  className="text-sm flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  {t('settings.capabilities.vision')}
-                </label>
-              </div>
-
-              <div className="flex items-center space-x-2">
-                <Checkbox
-                  id="cap-tools"
-                  checked={editingModel.model.capabilities?.tools || false}
-                  onCheckedChange={(checked) => {
-                    setEditingModel({
-                      ...editingModel,
-                      model: {
-                        ...editingModel.model,
-                        capabilities: {
-                          ...editingModel.model.capabilities,
-                          tools: checked as boolean,
-                        },
-                      },
-                    });
-                    onAutoSave?.();
-                  }}
-                />
-                <label
-                  htmlFor="cap-tools"
-                  className="text-sm flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Wrench className="h-3.5 w-3.5" />
-                  {t('settings.capabilities.tools')}
-                </label>
-              </div>
-
-              <div className="flex items-center space-x-2">
-                <Checkbox
-                  id="cap-streaming"
-                  checked={editingModel.model.capabilities?.streaming || false}
-                  onCheckedChange={(checked) => {
-                    setEditingModel({
-                      ...editingModel,
-                      model: {
-                        ...editingModel.model,
-                        capabilities: {
-                          ...editingModel.model.capabilities,
-                          streaming: checked as boolean,
-                        },
-                      },
-                    });
-                    onAutoSave?.();
-                  }}
-                />
-                <label
-                  htmlFor="cap-streaming"
-                  className="text-sm flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Zap className="h-3.5 w-3.5" />
-                  {t('settings.capabilities.streaming')}
-                </label>
-              </div>
+          {/* Supports images (opt-in vision capability for custom models) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="model-supports-images">{t('settings.supportsImages')}</Label>
+              <Switch
+                id="model-supports-images"
+                checked={supportsVision}
+                onCheckedChange={(checked) => {
+                  setSupportsVision(checked);
+                  setVisionTouched(true);
+                }}
+              />
             </div>
-          </div>
-
-          {/* Advanced Settings */}
-          <div className="space-y-3 pt-3 border-t">
-            <Label className="text-base">{t('settings.advancedSettings')}</Label>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
-                <Label className="text-sm">{t('settings.contextWindowLabel')}</Label>
-                <Input
-                  type="number"
-                  placeholder={t('settings.contextWindowPlaceholder')}
-                  value={editingModel.model.contextWindow || ''}
-                  onChange={(e) =>
-                    setEditingModel({
-                      ...editingModel,
-                      model: {
-                        ...editingModel.model,
-                        contextWindow: e.target.value ? parseInt(e.target.value) : undefined,
-                      },
-                    })
-                  }
-                  onBlur={() => onAutoSave?.()}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label className="text-sm">{t('settings.outputWindowLabel')}</Label>
-                <Input
-                  type="number"
-                  placeholder={t('settings.outputWindowPlaceholder')}
-                  value={editingModel.model.outputWindow || ''}
-                  onChange={(e) =>
-                    setEditingModel({
-                      ...editingModel,
-                      model: {
-                        ...editingModel.model,
-                        outputWindow: e.target.value ? parseInt(e.target.value) : undefined,
-                      },
-                    })
-                  }
-                  onBlur={() => onAutoSave?.()}
-                />
-              </div>
-            </div>
+            <p className="text-xs text-muted-foreground">{t('settings.supportsImagesHint')}</p>
           </div>
 
           {/* Test Model */}
@@ -309,11 +172,7 @@ export function ModelEditDialog({
                 variant="outline"
                 size="sm"
                 onClick={handleTestModel}
-                disabled={
-                  !editingModel.model.id ||
-                  testStatus === 'testing' ||
-                  (requiresApiKey && !apiKey && !isServerConfigured)
-                }
+                disabled={!id.trim() || !providerId || testStatus === 'testing'}
                 className={cn(
                   testStatus === 'success' && 'border-green-600 text-green-600 hover:bg-green-50',
                   testStatus === 'error' && 'border-red-600 text-red-600 hover:bg-red-50',
@@ -329,14 +188,16 @@ export function ModelEditDialog({
               <div
                 className={cn(
                   'rounded-lg p-3 text-sm',
-                  testStatus === 'success' && 'bg-green-50 text-green-700 border border-green-200',
-                  testStatus === 'error' && 'bg-red-50 text-red-700 border border-red-200',
+                  testStatus === 'success' &&
+                    'bg-green-50 text-green-700 border border-green-200 dark:bg-green-950/50 dark:text-green-400 dark:border-green-800',
+                  testStatus === 'error' &&
+                    'bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/50 dark:text-red-400 dark:border-red-800',
                 )}
               >
                 <div className="flex items-start gap-2 flex-wrap">
                   {testStatus === 'success' && <CheckCircle className="h-4 w-4 mt-0.5 shrink-0" />}
                   {testStatus === 'error' && <XCircle className="h-4 w-4 mt-0.5 shrink-0" />}
-                  <p className="flex-1 break-words">{testMessage}</p>
+                  <div className="flex-1 break-words">{testMessage}</div>
                 </div>
               </div>
             )}
@@ -344,10 +205,23 @@ export function ModelEditDialog({
 
           {/* Footer */}
           <div className="flex items-center justify-end gap-2 pt-3 border-t">
-            <Button variant="outline" size="sm" onClick={handleClose}>
+            <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               {t('settings.cancelEdit')}
             </Button>
-            <Button size="sm" onClick={onSave}>
+            <Button
+              size="sm"
+              disabled={!id.trim() || Number.isNaN(parsedContextWindow)}
+              onClick={() => {
+                if (!id.trim() || Number.isNaN(parsedContextWindow)) {
+                  return;
+                }
+                void onSave(
+                  id.trim(),
+                  parsedContextWindow,
+                  visionTouched ? supportsVision : vision,
+                );
+              }}
+            >
               {t('settings.saveModel')}
             </Button>
           </div>

@@ -45,7 +45,8 @@ import type { LanguageModel } from 'ai';
 
 import { createLogger } from '@/lib/logger';
 import { streamLLM } from '@/lib/ai/llm';
-import { buildVisionUserContent } from '@/lib/generation/prompt-formatters';
+import { buildVisionUserContent, parseBase64DataUrl } from '@openmaic/generation';
+import { prepareVisionImages } from '@/lib/server/generation/vision-images';
 import type { ThinkingConfig } from '@/lib/types/provider';
 
 import type {
@@ -56,13 +57,14 @@ import type {
   PBLProjectV2,
 } from '../types';
 import type { PBLSSEEvent } from '../api/sse';
-import { addEvaluation } from '../operations/evaluation';
-import { latestSubmissionForMicrotask } from '../operations/submission';
+import { streamPBLParts } from '../api/llm-stream';
+import { addEvaluation } from '../operations/runtime/evaluation';
+import { latestSubmissionForMicrotask } from '../operations/runtime/submission';
 import {
   buildFinalEvalPrompt,
   buildMilestoneEvalPrompt,
   buildTaskEvalPrompt,
-} from '../operations/eval-prompts';
+} from '../operations/runtime/eval-prompts';
 import {
   normalizeOptionalString,
   normalizeScore,
@@ -71,8 +73,9 @@ import {
   parseEvaluationTail,
   sanitizeMilestoneEvaluationFeedback,
   stripEvaluationTail,
-} from '../operations/eval-tail-parser';
-import { normalizeActGoals } from '../operations/completion-stats';
+} from '../operations/runtime/eval-tail-parser';
+import { normalizeActGoals } from '../operations/runtime/completion-stats';
+import { modelFailureEvent } from '../api/model-failure';
 
 const log = createLogger('PBL v2 Evaluator');
 
@@ -121,8 +124,9 @@ interface RunSharedArgs {
   thinkingConfig?: ThinkingConfig;
   /** When set (image submission + vision-capable model), the user turn is sent
    *  as a multimodal message carrying this image instead of a plain prompt.
-   *  Accepts an http(s) URL or a base64 data URL. */
+   *  A base64 data URL. */
   visionImageSrc?: string;
+  requiresImage?: boolean;
   signal?: AbortSignal;
 }
 
@@ -152,6 +156,25 @@ async function* runShared(args: RunSharedArgs): AsyncGenerator<PBLSSEEvent, void
   const isMilestone = kind === 'milestone';
   let lastSanitizedLength = 0;
   try {
+    const safeImages = visionImageSrc
+      ? await prepareVisionImages([{ id: 'submission', src: visionImageSrc }], log)
+      : [];
+    if (args.requiresImage && safeImages.length === 0) {
+      yield {
+        type: 'error',
+        code: 'IMAGE_NEEDS_CAPTION',
+        message: 'Add a description to the image.',
+      };
+      yield { type: 'done' };
+      return;
+    }
+    if (visionImageSrc && safeImages.length === 0) {
+      log.warn('Image submission evaluated without the image', {
+        kind,
+        milestoneId,
+        microtaskId,
+      });
+    }
     const result = streamLLM(
       {
         model: languageModel,
@@ -159,14 +182,12 @@ async function* runShared(args: RunSharedArgs): AsyncGenerator<PBLSSEEvent, void
         // Image submission on a vision-capable model → send the picture as a
         // multimodal user turn (reusing OpenMAIC's buildVisionUserContent).
         // Everything else keeps the plain text prompt unchanged.
-        ...(visionImageSrc
+        ...(safeImages.length
           ? {
               messages: [
                 {
                   role: 'user' as const,
-                  content: buildVisionUserContent(userPrompt, [
-                    { id: 'submission', src: visionImageSrc },
-                  ]),
+                  content: buildVisionUserContent(userPrompt, safeImages),
                 },
               ],
             }
@@ -176,59 +197,39 @@ async function* runShared(args: RunSharedArgs): AsyncGenerator<PBLSSEEvent, void
       `pbl-v2-evaluator-${kind}`,
       thinkingConfig,
     );
-    for await (const part of result.fullStream) {
-      switch (part.type) {
-        case 'text-delta': {
-          // AI SDK 6.x uses `text` for the chunk content; fall back to
-          // legacy `textDelta` for safety with older provider shims.
-          const delta =
-            (part as unknown as { text?: string; textDelta?: string }).text ??
-            (part as unknown as { textDelta?: string }).textDelta ??
-            '';
-          if (delta) {
-            fullText += delta;
-            if (!shouldStreamTokens) {
-              break;
-            }
-            if (isMilestone) {
-              const sanitized = sanitizeMilestoneEvaluationFeedback(fullText);
-              const next = sanitized.slice(lastSanitizedLength);
-              if (next) {
-                yield { type: 'token', delta: next };
-                lastSanitizedLength = sanitized.length;
-              }
-              // When sanitized is shorter than fullText the LLM has
-              // started a disallowed section — stop yielding tokens
-              // but keep accumulating so the final evaluation still
-              // gets the complete text for structured-tail parsing.
-            } else {
-              yield { type: 'token', delta };
-            }
+    for await (const part of streamPBLParts(result.fullStream, 'LLM error')) {
+      if (part.type === 'error') {
+        yield part;
+        yield { type: 'done' };
+        return;
+      }
+      if (part.type !== 'token') continue;
+      fullText += part.delta;
+      if (shouldStreamTokens) {
+        if (isMilestone) {
+          const sanitized = sanitizeMilestoneEvaluationFeedback(fullText);
+          const next = sanitized.slice(lastSanitizedLength);
+          if (next) {
+            yield { type: 'token', delta: next };
+            lastSanitizedLength = sanitized.length;
           }
-          break;
+          // Keep accumulating hidden sections for structured-tail parsing.
+        } else {
+          yield part;
         }
-        case 'error': {
-          const errAny = (part as unknown as { error?: unknown }).error;
-          yield {
-            type: 'error',
-            code: 'LLM_ERROR',
-            message: errAny instanceof Error ? errAny.message : String(errAny ?? 'LLM error'),
-          };
-          yield { type: 'done' };
-          return;
-        }
-        case 'finish':
-        default:
-          break;
       }
     }
   } catch (err) {
     log.warn(`Evaluator turn threw: ${err instanceof Error ? err.message : String(err)}`);
-    yield {
-      type: 'error',
-      code: 'STREAM_ERROR',
-      message: err instanceof Error ? err.message : String(err),
-    };
+    yield modelFailureEvent(err, 'STREAM_ERROR');
+    yield { type: 'done' };
+    return;
+  }
+
+  // An empty stream carries no evidence to save. Keep its original step
+  // retryable instead of committing a blank card or advancing to the report.
+  if (!fullText.trim()) {
+    yield { type: 'error', code: 'EMPTY_EVALUATION', message: 'The evaluation was empty.' };
     yield { type: 'done' };
     return;
   }
@@ -351,6 +352,16 @@ export async function* runTaskEvaluation(
     args.hasVision && latest?.fileUrl && (latest.mimeType?.startsWith('image/') ?? false)
       ? latest.fileUrl
       : undefined;
+  // The submission dialog sends the picture inline.
+  if (visionImageSrc && !parseBase64DataUrl(visionImageSrc)) {
+    yield {
+      type: 'error',
+      code: 'INVALID_REQUEST',
+      message: 'A submitted image must be sent inline, as a base64 data URL.',
+    };
+    yield { type: 'done' };
+    return;
+  }
   log.info(
     `Task eval start: project=${project.title.slice(0, 40)} milestone=${milestone.title.slice(0, 40)} task=${microtask.title.slice(0, 40)}${visionImageSrc ? ' [vision]' : ''}`,
   );
@@ -364,6 +375,7 @@ export async function* runTaskEvaluation(
     languageModel,
     thinkingConfig,
     visionImageSrc,
+    requiresImage: latest?.mimeType?.startsWith('image/') && !latest.content?.trim(),
     signal,
   })) {
     yield ev;

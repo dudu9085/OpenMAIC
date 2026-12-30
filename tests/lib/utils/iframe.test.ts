@@ -50,10 +50,19 @@ describe('patchHtmlForIframe', () => {
     expect(ls.getItem('a')).toBeNull();
   });
 
-  it('falls back to prepending when there is no <head>', () => {
+  it('creates a head when the authored document has none', () => {
     const out = patchHtmlForIframe('<div>no head</div>');
-    // The error-capture shim is injected first, so it leads the prepended block.
-    expect(out.startsWith('\n<script data-iframe-error-shim>')).toBe(true);
+    expect(out.startsWith('<head>\n<script data-iframe-error-shim>')).toBe(true);
+    expect(out.indexOf('</head>')).toBeLessThan(out.indexOf('<div>'));
+  });
+
+  it('does not treat head-like text in comments or scripts as the document head', () => {
+    const authoredScript = 'const template = "<head>"; window.__template = template;';
+    const html = `<!doctype html><!-- <head> --><html><body><script>${authoredScript}</script></body></html>`;
+    const out = patchHtmlForIframe(html);
+
+    expect(out).toContain(`<script>${authoredScript}</script>`);
+    expect(out.indexOf('data-iframe-error-shim')).toBeLessThan(out.indexOf('<body>'));
   });
 
   it('injects the error-capture shim before the storage shim and page scripts', () => {
@@ -98,6 +107,37 @@ describe('patchHtmlForIframe', () => {
     win.console.error('console boom');
     expect(posts[3][0]).toMatchObject({ errorKind: 'console.error' });
     expect(String(posts[3][0].message)).toContain('console boom');
+  });
+
+  it('the error shim ignores the benign ResizeObserver loop notice', () => {
+    const out = patchHtmlForIframe('<html><head></head><body></body></html>');
+    const shim = out.match(/<script data-iframe-error-shim>([\s\S]*?)<\/script>/)?.[1];
+    const posts: Array<[Record<string, unknown>, string]> = [];
+    const handlers: Record<string, (e: unknown) => void> = {};
+    const win = {
+      parent: { postMessage: (m: Record<string, unknown>, o: string) => posts.push([m, o]) },
+      addEventListener: (t: string, cb: (e: unknown) => void) => {
+        handlers[t] = cb;
+      },
+      console: { error: (..._args: unknown[]) => {} },
+    };
+    new Function('window', shim as string)(win);
+
+    handlers.error({
+      message: 'ResizeObserver loop completed with undelivered notifications.',
+      filename: 'about:srcdoc',
+    });
+    handlers.error({ message: 'ResizeObserver loop limit exceeded' });
+    expect(posts).toHaveLength(0);
+
+    // Not buffered either, so a replay request has nothing to re-emit.
+    handlers.message({ data: { __maicErrorReplayRequest: true } });
+    expect(posts).toHaveLength(0);
+
+    // Real errors still get through.
+    handlers.error({ message: 'ReferenceError: x is not defined' });
+    expect(posts).toHaveLength(1);
+    expect(String(posts[0][0].message)).toContain('x is not defined');
   });
 
   it('the error shim buffers errors and re-emits them on a parent replay request', () => {
